@@ -381,6 +381,21 @@ def _pick_accounts(limit=6, need_uid=False):
 
 
 def _gql(account, entry, op, sha, variables, timeout=30):
+    body = {
+        "operationName": op,
+        "extensions": {"persistedQuery": {"version": 1, "sha256Hash": sha}},
+        "variables": variables,
+    }
+    return _gql_post(account, entry, body, timeout)
+
+
+def _gql_raw(account, entry, op, query, variables=None, timeout=40):
+    """未持久化查询（直接发 query 文本）。官网「所有活动」页用的 NewAllCampaignsPage 走这里。"""
+    body = {"operationName": op, "query": query, "variables": variables or {}}
+    return _gql_post(account, entry, body, timeout)
+
+
+def _gql_post(account, entry, body, timeout=30):
     headers = {
         "Accept": "application/json",
         "Accept-Language": "en-US",
@@ -399,14 +414,20 @@ def _gql(account, entry, op, sha, variables, timeout=30):
         "x-kpsdk-v": entry.get("v") or "",
         "client-session-id": entry.get("sid") or "",
     }
-    body = {
-        "operationName": op,
-        "extensions": {"persistedQuery": {"version": 1, "sha256Hash": sha}},
-        "variables": variables,
-    }
     req = urllib.request.Request(BRIDGE_URL, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
     with _LOCAL.open(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
+
+
+# 官网「所有活动」页的真实查询：dropsCampaigns(includeUpcoming) 返回平台全量活动（226 个），
+# 不像 ViewerDropsDashboard.rewardCampaignsAvailableToUser 只返回当前账号可领的 9 个子集。
+ALL_CAMPAIGNS_OP = "NewAllCampaignsPage"
+ALL_CAMPAIGNS_QUERY = (
+    "query NewAllCampaignsPage{dropsCampaigns(includeUpcoming:true){id name brandName status startAt endAt "
+    "game{id displayName boxArtURL(width:144,height:192) viewersCount} "
+    "rewardGroups{id progressCriteria{categories{id displayName} requirementType requirements{minutesWatched subs}} "
+    "rewards{id name thumbnailURL distributionType}}}}"
+)
 
 
 def _iso_now_after(s):
@@ -474,6 +495,168 @@ def _reward_item(x):
     }
 
 
+def _camp_is_reward(c):
+    """全量 dropsCampaigns 里判断是否属于「奖励活动」：
+    兑换码型奖励(CODE：Minecraft/7 个等) 或 品牌合集(Pokemon 假日系列这一类的 POOL/BADGE 合集)。"""
+    brand = (c.get("brandName") or "").strip().lower()
+    if brand == "pokemon":
+        return True
+    for g in c.get("rewardGroups") or []:
+        for r in g.get("rewards") or []:
+            if (r.get("distributionType") or "").upper() == "CODE":
+                return True
+    return False
+
+
+def _reward_from_all(c):
+    """从 NewAllCampaignsPage 的 dropsCampaign 构造前端奖励卡片结构（详情缺失时的兜底）。"""
+    g = c.get("game") or {}
+    end = c.get("endAt") or ""
+    start = c.get("startAt") or ""
+    groups = []
+    for grp in c.get("rewardGroups") or []:
+        pc = grp.get("progressCriteria") or {}
+        rq = pc.get("requirements") or {}
+        rw = [{"name": r.get("name") or "", "image": r.get("thumbnailURL") or "", "url": ""}
+              for r in (grp.get("rewards") or [])]
+        if rw:
+            groups.append({"minutes": int(rq.get("minutesWatched") or 0),
+                           "subs": int(rq.get("subs") or 0), "rewards": rw})
+    umin = max([g["minutes"] for g in groups] or [0])
+    usub = min([g["subs"] for g in groups if g["subs"]] or [0])
+    return {
+        "kind": "reward", "id": c.get("id") or "", "name": c.get("name") or "",
+        "game": g.get("displayName") or "", "gameId": str(g.get("id") or ""),
+        "boxArt": g.get("boxArtURL") or "", "imageURL": "",
+        "status": "EXPIRED" if (end and _iso_now_after(end)) else "ACTIVE",
+        "startAt": start, "endAt": end,
+        "detailsURL": "", "externalURL": "", "owner": c.get("brandName") or "",
+        "isSitewide": False, "summary": "", "instructions": "",
+        "unlock": {"minutes": umin, "subs": usub}, "groups": groups,
+    }
+
+
+def _merge_reward_campaigns(user_rewards, allc, account, entry):
+    """把平台全量 dropsCampaigns 里的「奖励活动」并进 UI 奖励列表。
+
+    ViewerDropsDashboard.rewardCampaignsAvailableToUser 只返回账号/地区可领的子集
+    （我们账号只有 4 个 Minecraft）。「所有活动」页的 dropsCampaigns 是全量：
+    能拿到全部 7 个 Minecraft + Fallout 76: World Pets + 宝可梦合集。
+    - 账号子集已有的条目保留其完整详情（解锁时长/订阅/摘要）
+    - 账号子集没有的奖励活动（Defrosting/Fox Dive/Brain Freeze/Fallout）用 DropCampaignDetails 补全
+    - 同名多地区副本去重；brand=Pokemon 的子活动合并为一个合集条目
+    """
+    by_id = {x.get("id"): x for x in user_rewards if x.get("id")}
+    picks, seen = [], set()
+    for c in allc or []:
+        if not _camp_is_reward(c):
+            continue
+        nm = (c.get("name") or "").strip().lower()
+        brand = (c.get("brandName") or "").strip().lower()
+        key = ("brand:" + brand) if brand == "pokemon" else ("nm:" + nm)
+        if key in seen:
+            continue
+        seen.add(key)
+        picks.append((c, key))
+    if not picks:
+        return user_rewards
+
+    detail_cache = {}
+
+    def _camp_detail(cid):
+        if cid in detail_cache:
+            return detail_cache[cid]
+        camp = None
+        try:
+            jd = _gql(account, entry, "DropCampaignDetails", DETAIL_HASH,
+                      {"channelLogin": str(account.get("user_id") or ""), "dropID": cid}, timeout=30)
+            camp = (((jd.get("data") or {}).get("user") or {}).get("dropCampaign")) or None
+        except Exception:
+            camp = None
+        detail_cache[cid] = camp
+        return camp
+
+    def _apply_detail(d, camp):
+        gg = camp.get("game") or {}
+        drops = []
+        for td in camp.get("timeBasedDrops") or []:
+            bw = []
+            for be in td.get("benefitEdges") or []:
+                b = be.get("benefit") or {}
+                bw.append({"name": b.get("name") or "", "image": b.get("imageAssetURL") or "", "url": ""})
+            drops.append({"minutes": int(td.get("requiredMinutesWatched") or 0),
+                          "subs": int(td.get("requiredSubs") or 0), "rewards": bw})
+        grps = [x for x in drops if x["rewards"]]
+        end = camp.get("endAt") or d.get("endAt") or ""
+        d.update({
+            "name": camp.get("name") or d.get("name") or "",
+            "game": gg.get("displayName") or d.get("game") or "",
+            "gameId": str(gg.get("id") or d.get("gameId") or ""),
+            "boxArt": gg.get("boxArtURL") or d.get("boxArt") or "",
+            "imageURL": camp.get("imageURL") or d.get("imageURL") or "",
+            "status": "EXPIRED" if (end and _iso_now_after(end)) else "ACTIVE",
+            "startAt": camp.get("startAt") or d.get("startAt") or "",
+            "endAt": end,
+            "detailsURL": camp.get("detailsURL") or d.get("detailsURL") or "",
+            "owner": (camp.get("owner") or {}).get("name") or d.get("owner") or "",
+            "summary": camp.get("description") or d.get("summary") or "",
+        })
+        if grps:
+            d["groups"] = grps
+            d["unlock"] = {"minutes": grps[0]["minutes"], "subs": grps[0]["subs"]}
+        return d
+
+    out = []
+    for c, key in picks:
+        cid = c.get("id") or ""
+        if key == "brand:pokemon":
+            subs = [x for x in allc if (x.get("brandName") or "").strip().lower() == "pokemon"]
+            base, groups = None, []
+            start, end = None, None
+            for s in subs:
+                d0 = by_id.get(s.get("id")) or _reward_from_all(s)
+                if base is None:
+                    base = dict(d0)
+                groups.extend(d0.get("groups") or [])
+                v = d0.get("startAt")
+                if v and (start is None or v < start):
+                    start = v
+                v = d0.get("endAt")
+                if v and (end is None or v > end):
+                    end = v
+            if base is None:
+                continue
+            base.update({
+                "id": "pokemon-holiday-collection",
+                "name": base.get("name") or "Pokémon Holiday Collection",
+                "groups": groups,
+                "startAt": start or base.get("startAt") or "",
+                "endAt": end or base.get("endAt") or "",
+                "status": "EXPIRED" if (end and _iso_now_after(end)) else "ACTIVE",
+                "unlock": {"minutes": max([(g.get("minutes") or 0) for g in groups] or [0]),
+                           "subs": 0},
+            })
+            out.append(base)
+            continue
+        if cid in by_id:
+            d = dict(by_id[cid])
+            g = c.get("game") or {}
+            if not d.get("game") and g.get("displayName"):
+                d["game"] = g.get("displayName")
+                d["gameId"] = str(g.get("id") or "")
+                d["boxArt"] = d.get("boxArt") or g.get("boxArtURL") or ""
+            out.append(d)
+            continue
+        d = _reward_from_all(c)
+        camp = _camp_detail(cid)
+        if camp:
+            _apply_detail(d, camp)
+        out.append(d)
+    act = sorted([x for x in out if x.get("status") == "ACTIVE"], key=lambda x: x.get("endAt") or "")
+    ended = sorted([x for x in out if x.get("status") != "ACTIVE"], key=lambda x: x.get("endAt") or "", reverse=True)
+    return act + ended
+
+
 def fetch_campaigns():
     accounts = _pick_accounts(limit=6)
     if not accounts:
@@ -523,6 +706,15 @@ def fetch_campaigns():
             ra = sorted([x for x in rewards if x["status"] == "ACTIVE"], key=lambda x: x["endAt"])
             re_ = sorted([x for x in rewards if x["status"] != "ACTIVE"], key=lambda x: x["endAt"], reverse=True)
             rewards = ra + re_
+            # 「所有活动」全量列表（NewAllCampaignsPage）：rewardCampaignsAvailableToUser 只是
+            # 当前账号可领的子集；全量 dropsCampaigns 才有全部 7 个 Minecraft 奖励活动
+            try:
+                ja = _gql_raw(a, e, ALL_CAMPAIGNS_OP, ALL_CAMPAIGNS_QUERY)
+                allc = (ja.get("data") or {}).get("dropsCampaigns") or []
+                if allc:
+                    rewards = _merge_reward_campaigns(rewards, allc, a, e)
+            except Exception as ex:
+                warn = (warn + "; " if warn else "") + "全量活动补全失败: %s" % str(ex)[:80]
             res = {
                 "ok": True,
                 "ver": CACHE_VER,

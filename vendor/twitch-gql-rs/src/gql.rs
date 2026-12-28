@@ -348,7 +348,102 @@ pub async fn reward_campaigns (client: &Client) -> Result<Vec<RewardCampaign>, T
     check_response_error(&gql).await?;
     let gql: Value = gql.json().await?;
     let list = get_value_from_vec(gql, &["data", "rewardCampaignsAvailableToUser"])?;
-    let rewards: Vec<RewardCampaign> = serde_json::from_value(list)?;
+    let mut rewards: Vec<RewardCampaign> = serde_json::from_value(list)?;
+
+    // 官网「所有活动」页的真实查询 NewAllCampaignsPage：rewardCampaignsAvailableToUser 只是
+    // 当前账号/地区可领的子集（7 个 Minecraft 奖励活动只返回 4 个），dropsCampaigns 全量里
+    // 按 distributionType=CODE 补齐兑换码型奖励活动（Minecraft 7 个、Fallout 等）。
+    const ALL_CAMPAIGNS_QUERY: &str = "query NewAllCampaignsPage{dropsCampaigns(includeUpcoming:true){id name brandName status startAt endAt game{id displayName boxArtURL(width:144,height:192) viewersCount} rewardGroups{id progressCriteria{categories{id displayName} requirementType requirements{minutesWatched subs}} rewards{id name thumbnailURL distributionType}}}}";
+    if let Ok(resp) = client
+        .post(gql_url())
+        .json(&GQLOperation::new("NewAllCampaignsPage")._with_query(ALL_CAMPAIGNS_QUERY).with_variables(json!({})))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>().await {
+                if let Some(arr) = v.pointer("/data/dropsCampaigns").and_then(|x| x.as_array()) {
+                    let now = chrono::Utc::now();
+                    let mut known: std::collections::HashSet<String> = rewards.iter().map(|r| r.id.clone()).collect();
+                    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    for c in arr {
+                        let id = c.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                        if id.is_empty() || known.contains(id) {
+                            continue;
+                        }
+                        let name = c.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let is_code = c
+                            .get("rewardGroups")
+                            .and_then(|g| g.as_array())
+                            .map(|gs| {
+                                gs.iter().any(|g| {
+                                    g.get("rewards")
+                                        .and_then(|r| r.as_array())
+                                        .map(|rs| rs.iter().any(|r| r.get("distributionType").and_then(|d| d.as_str()) == Some("CODE")))
+                                        .unwrap_or(false)
+                                })
+                            })
+                            .unwrap_or(false);
+                        if !is_code {
+                            continue;
+                        }
+                        let starts = c.get("startAt").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let ends = c.get("endAt").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let expired = chrono::DateTime::parse_from_rfc3339(&ends)
+                            .map(|t| t.with_timezone(&chrono::Utc) <= now)
+                            .unwrap_or(false);
+                        if expired || !seen_names.insert(name.to_lowercase()) {
+                            continue;
+                        }
+                        let game = c.get("game").and_then(|g| {
+                            let gid = g.get("id")?.as_str()?.to_string();
+                            Some(CampaignGame {
+                                id: gid,
+                                displayName: g.get("displayName").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                boxArtURL: g.get("boxArtURL").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            })
+                        });
+                        let mut groups: Vec<RewardGroupSummary> = Vec::new();
+                        let mut goal: u64 = 0;
+                        if let Some(gs) = c.get("rewardGroups").and_then(|x| x.as_array()) {
+                            for g in gs {
+                                let req = g.get("progressCriteria").and_then(|p| p.get("requirements"));
+                                let minutes = req.and_then(|r| r.get("minutesWatched")).and_then(|x| x.as_u64()).unwrap_or(0);
+                                let subs = req.and_then(|r| r.get("subs")).and_then(|x| x.as_u64()).unwrap_or(0);
+                                if minutes > goal {
+                                    goal = minutes;
+                                }
+                                groups.push(RewardGroupSummary {
+                                    id: g.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                    name: String::new(),
+                                    unlockRequirements: Some(RewardUnlockRequirements {
+                                        subsGoal: Some(subs),
+                                        minuteWatchedGoal: Some(minutes),
+                                    }),
+                                });
+                            }
+                        }
+                        known.insert(id.to_string());
+                        rewards.push(RewardCampaign {
+                            id: id.to_string(),
+                            name,
+                            startsAt: starts,
+                            endsAt: ends,
+                            status: "ACTIVE".to_string(),
+                            summary: String::new(),
+                            isSitewide: false,
+                            game,
+                            unlockRequirements: Some(RewardUnlockRequirements {
+                                subsGoal: Some(0),
+                                minuteWatchedGoal: Some(goal),
+                            }),
+                            rewardGroups: groups,
+                        });
+                    }
+                }
+            }
+        }
+    }
     Ok(rewards)
 }
 
