@@ -1,4 +1,4 @@
-use std::{collections::{BTreeMap, HashMap, HashSet, VecDeque}, error::Error, path::Path, sync::Arc, time::Duration};
+use std::{collections::{BTreeMap, HashMap, HashSet, VecDeque}, error::Error, path::Path, sync::Arc, time::{Duration, Instant}};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rand::{RngExt, SeedableRng, rng, rngs::SmallRng, seq::{IndexedRandom, SliceRandom}};
@@ -6,8 +6,9 @@ use tokio::{fs::{self}, sync::{Mutex, Notify, mpsc::{self, UnboundedSender}}, ti
 use tracing::{debug, info, error, warn, level_filters::LevelFilter};
 use tracing_appender::rolling;
 use tracing_subscriber::fmt::{time::ChronoLocal, writer::BoxMakeWriter};
-use twitch_gql_rs::{TwitchClient, client_type::ClientType, error::ClaimDropError, structs::{DropCampaigns}};
+use twitch_gql_rs::{TwitchClient, client_type::ClientType, error::ClaimDropError, structs::DropCampaigns};
 use clap::Parser;
+use futures_util::StreamExt;
 
 mod r#static;
 mod stream;
@@ -17,6 +18,7 @@ mod webhook;
 use crate::{config::*, r#static::*, stream::*, webhook::{WebhookSendFormat, webhook_message_worker}};
 
 const STREAM_SLEEP: u64 = 59;
+const WATCH_TICK: u64 = 20;
 const MAX_COUNT: u64 = 3;
 
 async fn create_client_inner (home_dir: &Path, random_proxy: &Option<String>, state: &AppState, client_type: &ClientType) -> Result<(), Box<dyn Error>> {
@@ -162,10 +164,7 @@ async fn main () -> Result<(), Box<dyn Error>> {
     let mut rng = rng();
     proxies.shuffle(&mut rng);
 
-    let mut proxy_pool = proxies.iter().cycle();
-
-    let delete_dir = Path::new("delete_accounts");
-    let mut loaded_clients = Vec::new();
+    let delete_dir = Path::new("delete_accounts").to_path_buf();
     let mut entries = fs::read_dir(&home_dir).await?;
     let mut session_files: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
@@ -179,10 +178,41 @@ async fn main () -> Result<(), Box<dyn Error>> {
     // 最近写入的账号优先：即时签产出的 1-B 票与桥接器 TLS 匹配，
     // 否则按文件名顺序要扫过上万条旧票后才轮到有效账号。
     session_files.sort_by(|a, b| b.0.cmp(&a.0));
+    let total_files = session_files.len();
+
+    // 本地预过滤：只校验票据仍在时效窗口内的账号，避免为 2 万多个过期票据逐个发 GQL。
+    let integ_path = std::env::var("KSD_INTEGRITY_FILE").unwrap_or_else(|_| "data/integrity.json".to_string());
+    let integ_table: Option<serde_json::Value> = std::fs::read_to_string(&integ_path).ok().and_then(|s| serde_json::from_str(&s).ok());
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    const MAX_TICKET_AGE_MS: i64 = 90 * 60 * 1000;
+    let mut candidates: Vec<(std::path::PathBuf, Option<String>)> = Vec::new();
+    let mut skipped_old = 0usize;
     for (_mtime, path) in session_files {
-        {
-            let selected_proxy = proxy_pool.next();
-            let client = TwitchClient::load_from_file(&path, &selected_proxy.cloned()).await?;
+        let raw = match std::fs::read_to_string(&path) { Ok(r) => r, Err(_) => continue };
+        let val: serde_json::Value = match serde_json::from_str(&raw) { Ok(v) => v, Err(_) => continue };
+        let tok = val.get("access_token").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if let Some(tbl) = &integ_table {
+            let wt = tbl.get(&tok)
+                .and_then(|e| e.get("cd"))
+                .and_then(|c| c.as_str())
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|v| v.get("workTime").and_then(|x| x.as_i64()));
+            match wt {
+                Some(w) if now_ms - w <= MAX_TICKET_AGE_MS && now_ms - w >= -600_000 => {}
+                _ => { skipped_old += 1; continue; }
+            }
+        }
+        let proxy = if proxies.is_empty() { None } else { Some(proxies[candidates.len() % proxies.len()].clone()) };
+        candidates.push((path, proxy));
+    }
+    info!("账号文件 {} 个中，票据仍在时效窗口内待校验 {} 个（跳过过期/无票 {} 个）", total_files, candidates.len(), skipped_old);
+    let load_results: Vec<(std::path::PathBuf, Result<Arc<TwitchClient>, String>)> = futures_util::stream::iter(candidates.into_iter().map(|(path, proxy)| {
+        let delete_dir = delete_dir.clone();
+        async move {
+            let client = match TwitchClient::load_from_file(&path, &proxy).await {
+                Ok(c) => c,
+                Err(e) => return (path, Err(format!("加载失败：{e}"))),
+            };
             if let Err(e) = client.get_campaign().await {
                 // 只有明确的账号凭据失效才移入待删除；Kasada 票 TLS 指纹不匹配 /
                 // IntegrityCheckFailed / dropCampaigns:null / 502 / 网络抖动都不能当作废号，
@@ -192,20 +222,32 @@ async fn main () -> Result<(), Box<dyn Error>> {
                     || msg.contains("invalid_token") || msg.contains("token_expired");
                 if fatal {
                     if !delete_dir.exists() {
-                        fs::create_dir_all(&delete_dir).await?;
+                        let _ = fs::create_dir_all(&delete_dir).await;
                     }
                     let new_path = delete_dir.join(path.file_name().unwrap_or_default());
-                    client.save_file(&new_path).await?;
-                    fs::remove_file(&path).await?;
-                    error!("从文件 {} 加载账号失败，已移入待删除：{e}", path.display());
-                } else {
-                    warn!("从文件 {} 校验暂不可用，跳过且不删号：{e}", path.display());
+                    let _ = client.save_file(&new_path).await;
+                    let _ = fs::remove_file(&path).await;
+                    return (path, Err(format!("FATAL：已移入待删除：{e}")));
                 }
-                continue;
+                return (path, Err(format!("校验暂不可用：{e}")));
             }
-            loaded_clients.push(Arc::new(client));
+            (path, Ok(Arc::new(client)))
+        }
+    })).buffered(12).collect().await;
+    let mut loaded_clients = Vec::new();
+    for (path, res) in load_results {
+        match res {
+            Ok(c) => loaded_clients.push(c),
+            Err(msg) => {
+                if msg.starts_with("FATAL") {
+                    error!("从文件 {} {}", path.display(), msg);
+                } else {
+                    warn!("从文件 {} {}，跳过且不删号", path.display(), msg);
+                }
+            }
         }
     }
+    info!("账号校验完成：成功加载 {} 个有效账号", loaded_clients.len());
 
     let global_state = Arc::new(AppState::default());
     if !loaded_clients.is_empty() {
@@ -295,9 +337,7 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
     };
 
     if query_games.is_empty() && !games.is_empty() {
-        info!("配置的游戏暂无进行中的掉宝活动，10 分钟后重试……");
-        sleep(Duration::from_secs(10*60)).await;
-        return Ok(());
+        info!("配置的游戏暂无进行中的旧式掉宝活动，仍会继续运行新版奖励活动任务并定时刷新……");
     }
 
     let current_campaigns = if !games.is_empty() {
@@ -317,6 +357,7 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
     let (drop_id_tx, mut drop_id_rx) = mpsc::unbounded_channel::<String>();
     let (channel_tx, channel_rx) = tokio::sync::watch::channel(Option::<Channel>::None);
     let channel_rx2 = channel_tx.subscribe();
+    let reward_watch_rx = channel_tx.subscribe();
 
     let notify = Arc::new(Notify::new());
     let drop_campaigns = Arc::new(Mutex::new(current_campaigns.clone()));
@@ -334,15 +375,23 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
     } else {
         false
     };
-    watch_sync(clients.clone(), channel_rx, notify.clone()).await;
+    let hls_sem = Arc::new(tokio::sync::Semaphore::new(12));
+    watch_sync(clients.clone(), channel_rx, notify.clone(), hls_sem).await;
     info!("观看同步任务已成功启动");
     drop_sync(clients.clone(), home_dir, channel_rx2, notify.clone(), webhook_tx, weebhook_is_active, global_state.clone()).await;
     info!("掉宝进度追踪已启动");
     sweep_claim_all(clients.clone(), drop_id_tx, global_state.clone()).await;
     filter_streams(client.clone(), drop_campaigns.clone(), global_state.clone()).await;
     info!("已开始筛选直播间");
-    update_stream(channel_tx, notify, global_state.clone()).await;
+    update_stream(channel_tx, notify.clone(), global_state.clone()).await;
     info!("直播优先级已更新");
+    let reward_client = client.clone();
+    let reward_state = global_state.clone();
+    let reward_notify = notify.clone();
+    tokio::spawn(async move {
+        reward_watch_scheduler(reward_client, reward_watch_rx, reward_notify, reward_state).await;
+    });
+    info!("新版奖励活动观看调度已启动");
 
     let pending_drops = Arc::new(Mutex::new(HashSet::new()));
     {
@@ -485,13 +534,18 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
     Ok(())
 }
 
-async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Receiver<Option<Channel>>, notify: Arc<Notify>) {
+async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Receiver<Option<Channel>>, notify: Arc<Notify>, hls_sem: Arc<tokio::sync::Semaphore>) {
     for client in clients {
         let notify = notify.clone();
+        let hls_sem = hls_sem.clone();
         let mut watch_rx = rx.clone();
         tokio::spawn(async move {
             let mut old_stream_name = String::new();
             let mut now_watching_stream: Option<(String, String, String)> = None;
+            let mut hls_cache: Option<String> = None;
+            let mut last_hls_ok: Option<Instant> = None;
+            let mut last_spade: Option<Instant> = None;
+            let mut last_warn = Instant::now() - Duration::from_secs(3600);
             loop {
                 let watching = {
                     let current = watch_rx.borrow();
@@ -513,6 +567,9 @@ async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Re
                     info!("正在观看频道 {}", watching.channel_login);
                     old_stream_name = watching.channel_login.clone();
                     now_watching_stream = None;
+                    hls_cache = None;
+                    last_hls_ok = None;
+                    last_spade = None;
                 }
 
                 let (stream_id, game_name, game_id) = match &now_watching_stream {
@@ -542,20 +599,42 @@ async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Re
                     }
                 };
 
-                match client.send_watch(&watching.channel_login, &stream_id, &watching.channel_id, Some(&game_name), Some(&game_id)).await {
-                    Ok(_) => {
-                        tokio::select! {
-                            _ = watch_rx.changed() => {},
-                            _ = sleep(Duration::from_secs(STREAM_SLEEP)) => {},
-                        };
-                    },
+                // 新版掉宝/奖励活动由播放侧计数：每 ~20s 用 HLS 播放列表 + 分片 HEAD 模拟观看
+                let hls_res = {
+                    let _permit = tokio::select! {
+                        p = hls_sem.acquire() => match p {
+                            Ok(p) => p,
+                            Err(_) => continue,
+                        },
+                        _ = watch_rx.changed() => continue,
+                    };
+                    client.send_watch_hls_cached(&watching.channel_login, &mut hls_cache).await
+                };
+                match hls_res {
+                    Ok(_) => { last_hls_ok = Some(Instant::now()); }
                     Err(e) => {
-                        error!("发送频道 {} 的观看心跳失败：{e}", watching.channel_login);
-                        tokio::select! {
-                            _ = watch_rx.changed() => {},
-                            _ = sleep(Duration::from_secs(STREAM_SLEEP)) => {},
-                        };
+                        if last_warn.elapsed() >= Duration::from_secs(300) {
+                            last_warn = Instant::now();
+                            warn!("频道 {} HLS 观看模拟失败：{e}", watching.channel_login);
+                        } else {
+                            debug!("频道 {} HLS 观看模拟失败：{e}", watching.channel_login);
+                        }
                     }
+                }
+
+                // 保留原有 minute-watched 上报（约每 55s 一次，兼容旧掉宝）
+                let send_spade = last_spade.map(|t| t.elapsed() >= Duration::from_secs(55)).unwrap_or(true);
+                if send_spade {
+                    last_spade = Some(Instant::now());
+                    if let Err(e) = client.send_watch(&watching.channel_login, &stream_id, &watching.channel_id, Some(&game_name), Some(&game_id)).await {
+                        debug!("发送频道 {} 的观看心跳失败：{e}", watching.channel_login);
+                    }
+                }
+
+                let _ = last_hls_ok;
+                tokio::select! {
+                    _ = watch_rx.changed() => {},
+                    _ = sleep(Duration::from_secs(WATCH_TICK)) => {},
                 }
             }
         });
@@ -602,8 +681,11 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
         let bars = bars.clone();
         let state_clone = state.clone();
         let mut rx_watch_clone = rx_watch.clone();
+        let init_delay_ms = rng().random_range(0..15000u64);
 
         tokio::spawn(async move {
+            // 错开各账号首次请求时间，避免上百账号同时打爆桥接器
+            sleep(Duration::from_millis(init_delay_ms)).await;
             //进度条
             let bar = bars.add(ProgressBar::new(1));
             bar.set_style(ProgressStyle::with_template("[{bar:40.cyan/blue}] {percent:.1}% ({pos}/{len} 分钟) {msg}").expect("创建进度条样式失败"));
@@ -647,11 +729,15 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
                 let required_minutes = drop_progress.requiredMinutesWatched;
                 let has_active_drop = !drop_progress.dropID.is_empty();
                 let tracked_drop_id = drop_progress.dropID.clone();
+                let is_reward_target = state_clone.reward_targets.lock().await.contains(&watching.channel_id);
 
-                let leave_channel = !has_active_drop;
+                // 奖励活动目标频道即使没有旧式掉宝也要持续观看，由 reward_watch_scheduler 负责释放
+                let leave_channel = !has_active_drop && !is_reward_target;
 
                 let message = if leave_channel {
                     "暂无可刷掉宝 • 等待中……"
+                } else if !has_active_drop && is_reward_target {
+                    "奖励活动观看中……"
                 } else if required_minutes > 0 && current_minutes >= required_minutes {
                     "✅ 可领取了！"
                 } else {
@@ -739,8 +825,10 @@ async fn sweep_claim_all(clients: Vec<Arc<TwitchClient>>, drop_id_tx: UnboundedS
         let drop_id_tx = drop_id_tx.clone();
         let state = state.clone();
         tokio::spawn(async move {
+            let init_ms = { let mut r = rand::rng(); r.random_range(0..60000u64) };
+            sleep(Duration::from_millis(init_ms)).await;
             loop {
-                sleep(Duration::from_secs(90)).await;
+                sleep(Duration::from_secs({ let mut r = rand::rng(); 120 + r.random_range(0..30u64) })).await;
 
                 let inv = match client.get_inventory().await {
                     Ok(inv) => inv,
@@ -804,6 +892,247 @@ async fn claim_now_or_queue(client: Arc<TwitchClient>, drop_id: String, instance
         },
         Err(e) => {
             error!("领取掉宝 {drop_id}（{}）失败：{e}", client.login.clone().unwrap_or_default());
+        }
+    }
+}
+// ---------------------------------------------------------------------------
+// 新版奖励活动（Rewards / Collections）观看调度
+// ---------------------------------------------------------------------------
+
+async fn release_reward_channel(state: &Arc<AppState>, ch: &Channel) {
+    state.reward_targets.lock().await.remove(&ch.channel_id);
+    state.channel_pool.lock().await.remove(ch);
+}
+
+async fn claim_reward_groups(clients: Vec<Arc<TwitchClient>>, campaign_id: String, group_id: String, group_name: String) {
+    let total = clients.len();
+    let results: Vec<(Result<(), String>,)> = futures_util::stream::iter(clients.into_iter().map(|client| {
+        let cid = campaign_id.clone();
+        let gid = group_id.clone();
+        async move {
+            let uid = client.user_id.clone().unwrap_or_default();
+            if uid.is_empty() {
+                return (Err("no user_id".to_string()),);
+            }
+            let inst = format!("{uid}#{cid}#{gid}");
+            match client.claim_drop(&inst).await {
+                Ok(_) => (Ok(()),),
+                Err(ClaimDropError::DropAlreadyClaimed) => (Ok(()),),
+                Err(e) => (Err(e.to_string()),),
+            }
+        }
+    })).buffer_unordered(8).collect().await;
+    let mut ok = 0usize;
+    let mut fail = 0usize;
+    let mut sample_err: Option<String> = None;
+    for (r,) in results {
+        match r {
+            Ok(_) => ok += 1,
+            Err(e) => {
+                fail += 1;
+                if sample_err.is_none() { sample_err = Some(e); }
+            }
+        }
+    }
+    if fail > 0 {
+        warn!(
+            "奖励组「{group_name}」领取：成功 {ok}/{total}，失败 {fail}，示例错误：{}",
+            sample_err.unwrap_or_default().chars().take(180).collect::<String>()
+        );
+    } else {
+        info!("奖励组「{group_name}」已为全部 {ok}/{total} 个账号领取");
+    }
+}
+
+async fn reward_watch_scheduler(
+    client: Arc<TwitchClient>,
+    mut watch_rx: tokio::sync::watch::Receiver<Option<Channel>>,
+    notify: Arc<Notify>,
+    state: Arc<AppState>,
+) {
+    use twitch_gql_rs::structs::RewardCampaign;
+    let mut campaigns: Vec<RewardCampaign> = Vec::new();
+    let mut campaigns_at = Instant::now() - Duration::from_secs(3600);
+    let mut target: Option<Channel> = None;
+    let mut target_campaigns: HashSet<String> = HashSet::new();
+    let mut consumed: HashMap<String, Instant> = HashMap::new();
+    let mut claim_attempt_at: HashMap<String, Instant> = HashMap::new();
+    let mut target_checked = Instant::now() - Duration::from_secs(60);
+
+    loop {
+        sleep(Duration::from_secs(15)).await;
+
+        if campaigns_at.elapsed() >= Duration::from_secs(300) {
+            match client.get_reward_campaigns().await {
+                Ok(list) => {
+                    let now = chrono::Utc::now();
+                    let watchable: Vec<RewardCampaign> = list
+                        .into_iter()
+                        .filter(|c| {
+                            let starts_ok = chrono::DateTime::parse_from_rfc3339(&c.startsAt)
+                                .map(|t| t.with_timezone(&chrono::Utc) <= now)
+                                .unwrap_or(true);
+                            let ends_ok = chrono::DateTime::parse_from_rfc3339(&c.endsAt)
+                                .map(|t| t.with_timezone(&chrono::Utc) > now)
+                                .unwrap_or(true);
+                            let watch_goal = c.unlockRequirements.as_ref().and_then(|u| u.minuteWatchedGoal).unwrap_or(0) > 0
+                                || c.rewardGroups.iter().any(|g| {
+                                    g.unlockRequirements.as_ref().and_then(|u| u.minuteWatchedGoal).unwrap_or(0) > 0
+                                });
+                            starts_ok && ends_ok && watch_goal
+                        })
+                        .collect();
+                    info!(
+                        "新版奖励活动：可观看推进 {} 个：{}",
+                        watchable.len(),
+                        watchable.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(" / ")
+                    );
+                    campaigns = watchable;
+                    campaigns_at = Instant::now();
+                }
+                Err(e) => debug!("获取新版奖励活动列表失败：{e}"),
+            }
+        }
+        if campaigns.is_empty() {
+            continue;
+        }
+
+        // 1) 查询每个活动进度，归类「需要继续观看」与「奖励可领取」
+        let mut needing: Vec<String> = Vec::new();
+        let mut ready: Vec<(String, String, String)> = Vec::new();
+        let mut progress_failed = false;
+        for c in &campaigns {
+            let prog = match client.get_reward_campaign_progress(&c.id).await {
+                Ok(p) => p,
+                Err(e) => {
+                    progress_failed = true;
+                    debug!("奖励活动 {}（{}）进度查询失败：{e}", c.name, c.id);
+                    continue;
+                }
+            };
+            let mut need_this = false;
+            for g in &prog.rewardGroups {
+                let Some(pc) = &g.progressCriteria else { continue };
+                if !pc.requirementType.eq_ignore_ascii_case("WATCH") {
+                    continue;
+                }
+                let minutes = pc.requirements.minutesWatched.unwrap_or(0);
+                if minutes == 0 {
+                    continue;
+                }
+                let selfe = g.self_edge.as_ref();
+                let status = selfe.map(|s| s.status.to_uppercase()).unwrap_or_default();
+                if matches!(status.as_str(), "CLAIMED" | "FULFILLED" | "COMPLETED" | "EXPIRED" | "EXPIRED_FOR_ALL") {
+                    continue;
+                }
+                let cur = selfe.and_then(|s| s.currentMinutesWatched).unwrap_or(0);
+                let grants = selfe.and_then(|s| s.grantCount).unwrap_or(0);
+                let rep = pc.repeatableConfig.as_ref();
+                let repeat_times = rep.map(|r| r.repeatableTimes).unwrap_or(1);
+                let need_all = rep.map(|r| r.shouldCompleteAllRepeatsToEarn).unwrap_or(false);
+                if cur < minutes {
+                    need_this = true;
+                } else if repeat_times > 1 && need_all {
+                    if grants >= repeat_times {
+                        ready.push((prog.id.clone(), g.id.clone(), g.name.clone()));
+                    }
+                    // 其余情况：当前窗口额度已满，等待下一个日窗口，不算 needing
+                } else {
+                    ready.push((prog.id.clone(), g.id.clone(), g.name.clone()));
+                }
+            }
+            if need_this {
+                needing.push(prog.id.clone());
+            }
+        }
+
+        // 2) 领取已满足条件的奖励组（给全部已加载账号）
+        if !ready.is_empty() {
+            for (cid, gid, gname) in ready {
+                let key = format!("{cid}#{gid}");
+                if claim_attempt_at.get(&key).map(|t| t.elapsed() < Duration::from_secs(600)).unwrap_or(false) {
+                    continue;
+                }
+                claim_attempt_at.insert(key, Instant::now());
+                let cls = state.accounts.lock().await.clone();
+                if let Some(cls) = cls {
+                    info!("奖励组「{gname}」满足条件，开始为 {} 个账号领取……", cls.len());
+                    tokio::spawn(claim_reward_groups(cls, cid, gid, gname));
+                }
+            }
+        }
+
+        // 3) 释放不再需要 / 已下播的目标频道
+        let current_watch = {
+            let w = watch_rx.borrow();
+            w.clone()
+        };
+        if let Some(t) = &target {
+            let still_needed = target_campaigns.iter().any(|id| needing.contains(id));
+            if !still_needed && !progress_failed {
+                info!("新版奖励活动频道 {} 已满足当前轮次，释放频道", t.channel_login);
+                release_reward_channel(&state, t).await;
+                consumed.insert(t.channel_id.clone(), Instant::now());
+                target = None;
+                target_campaigns.clear();
+                notify.notify_one();
+                state.reward_notify.notify_one();
+            } else if target_checked.elapsed() >= Duration::from_secs(30) {
+                target_checked = Instant::now();
+                let offline = matches!(client.get_stream_info(&t.channel_login).await, Ok(info) if info.stream.is_none());
+                if offline {
+                    info!("新版奖励活动频道 {} 已下播，释放并切换下一个", t.channel_login);
+                    release_reward_channel(&state, t).await;
+                    consumed.insert(t.channel_id.clone(), Instant::now());
+                    target = None;
+                    target_campaigns.clear();
+                    notify.notify_one();
+                    state.reward_notify.notify_one();
+                }
+            }
+        }
+
+        // 4) 没有目标频道时，从需要推进的活动里选一个能同时覆盖最多活动的直播频道
+        if target.is_none() && !needing.is_empty() {
+            let mut candidates: HashMap<String, (Channel, u32, u64, HashSet<String>)> = HashMap::new();
+            for cid in &needing {
+                match client.get_reward_participating_channels(cid, 15).await {
+                    Ok(parts) => {
+                        for p in parts {
+                            let Some(stream) = p.stream.as_ref() else { continue };
+                            let e = candidates.entry(p.id.clone()).or_insert_with(|| (
+                                Channel { channel_id: p.id.clone(), channel_login: p.login.clone() },
+                                0,
+                                0,
+                                HashSet::new(),
+                            ));
+                            e.1 += 1;
+                            e.2 = e.2.max(stream.viewersCount.unwrap_or(0));
+                            e.3.insert(cid.clone());
+                        }
+                    }
+                    Err(e) => debug!("获取奖励活动 {}（{}）参与频道失败：{e}", cid, cid),
+                }
+            }
+            let best = candidates
+                .into_iter()
+                .filter(|(id, _)| consumed.get(id).map(|t| t.elapsed() > Duration::from_secs(180)).unwrap_or(true))
+                .max_by_key(|(_, (_, cnt, viewers, _))| (*cnt, *viewers));
+            if let Some((_id, (ch, cnt, viewers, cset))) = best {
+                state.channel_pool.lock().await.insert(ch.clone());
+                state.reward_targets.lock().await.insert(ch.channel_id.clone());
+                target = Some(ch.clone());
+                target_campaigns = cset;
+                target_checked = Instant::now();
+                let same = current_watch.as_ref().map(|w| w.channel_id == ch.channel_id).unwrap_or(false);
+                state.reward_notify.notify_one();
+                if !same {
+                    notify.notify_one();
+                }
+                info!("新版奖励活动观看目标：{}（覆盖 {} 个活动，观众 {}）", ch.channel_login, cnt, viewers);
+            } else {
+                debug!("新版奖励活动暂无可看的直播参与频道（可能指定主播未开播）");
+            }
         }
     }
 }

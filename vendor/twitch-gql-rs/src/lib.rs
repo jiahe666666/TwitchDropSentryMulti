@@ -53,7 +53,7 @@ mod api;
 use gql::*;
 use api::*;
 
-use crate::{client_type::ClientType, structs::{AvailableDrops, CampaignDetails, ClaimDrop, CurrentDrop, Drops, GameDirectory, GetInventory, PlaybackAccessToken, StreamInfo}};
+use crate::{client_type::ClientType, structs::{AvailableDrops, CampaignDetails, ClaimDrop, CurrentDrop, Drops, GameDirectory, GetInventory, PlaybackAccessToken, RewardCampaign, RewardCampaignProgress, RewardParticipant, StreamInfo}};
 /// All data structures used in the project
 pub mod structs;
 /// Client types
@@ -157,7 +157,7 @@ async fn get_headers(
 
 async fn build_client (twitch_client: &TwitchClient, proxy: &Option<String>) -> Result<Client, SystemError> {
     let headers = get_headers(&twitch_client.client_id, &twitch_client.user_agent, &twitch_client.device_id, &twitch_client.access_token).await?;
-    let mut builder = ClientBuilder::new().default_headers(headers);
+    let mut builder = ClientBuilder::new().default_headers(headers).timeout(std::time::Duration::from_secs(35));
 
     if let Some(pr) = &proxy {
         let proxy = Proxy::all(pr).map_err(|e| SystemError::InvalidProxy { proxy_url: pr.to_string(), details: e.to_string() })?;
@@ -378,6 +378,35 @@ impl TwitchClient {
     pub async fn claim_drop (&self, drop_instance_id: &str) -> Result<ClaimDrop, ClaimDropError> {
         let claim = claim_drop(&self.client, drop_instance_id).await?;
         Ok(claim)
+    }
+
+    /// 新版奖励活动列表（订阅奖励 / 合集 / 每日观看奖励等）。
+    pub async fn get_reward_campaigns (&self) -> Result<Vec<RewardCampaign>, TwitchError> {
+        let list = reward_campaigns(&self.client).await?;
+        Ok(list)
+    }
+
+    /// 单个奖励活动的解锁条件与当前账号进度。
+    pub async fn get_reward_campaign_progress (&self, campaign_id: &str) -> Result<RewardCampaignProgress, TwitchError> {
+        let p = reward_campaign_progress(&self.client, campaign_id).await?;
+        Ok(p)
+    }
+
+    /// 奖励活动当前参与且正在直播的频道。
+    pub async fn get_reward_participating_channels (&self, campaign_id: &str, first: u64) -> Result<Vec<RewardParticipant>, TwitchError> {
+        let list = reward_participating_channels(&self.client, campaign_id, first).await?;
+        Ok(list)
+    }
+
+    /// 某频道下所有奖励活动的当前账号进度。
+    pub async fn get_channel_reward_progress (&self, channel_id: &str) -> Result<Vec<RewardCampaignProgress>, TwitchError> {
+        let list = channel_reward_progress(&self.client, channel_id).await?;
+        Ok(list)
+    }
+
+    /// 通过 HLS 播放列表 + 分片 HEAD 模拟观看（推进新版掉宝/奖励活动进度），复用缓存的最低画质播放列表 URL。
+    pub async fn send_watch_hls_cached (&self, channel_login: &str, cache: &mut Option<String>) -> Result<(), TwitchError> {
+        send_watch_hls_cached(&self.client, channel_login, cache).await
     }
 }
 

@@ -332,3 +332,108 @@ pub async fn slug_redirect (client: &Client, game_name: &str) -> Result<String, 
     };
     Ok(slug.to_string())
 }
+// ---------------------------------------------------------------------------
+// 新版奖励活动（Rewards / Collections）相关查询
+// ---------------------------------------------------------------------------
+
+/// 新版掉宝页「所有活动」里的奖励活动（订阅奖励 / 合集 / 每日观看奖励等）。
+/// 使用当前 ViewerDropsDashboard 持久化查询 hash 并带 fetchRewardCampaigns: true。
+pub async fn reward_campaigns (client: &Client) -> Result<Vec<RewardCampaign>, TwitchError> {
+    let gql = GQLOperation::new("ViewerDropsDashboard")
+        .with_extensions("69750554e0a81492f2d343558f84bdf3e324767650a2dbb6e79a3c629b4548cf")
+        .with_variables(json!({
+            "fetchRewardCampaigns": true
+        }));
+    let gql = client.post(gql_url()).json(&gql).send().await?;
+    check_response_error(&gql).await?;
+    let gql: Value = gql.json().await?;
+    let list = get_value_from_vec(gql, &["data", "rewardCampaignsAvailableToUser"])?;
+    let rewards: Vec<RewardCampaign> = serde_json::from_value(list)?;
+    Ok(rewards)
+}
+
+/// 奖励活动的进度与解锁条件（自定义 GraphQL 查询，Twitch 接受非持久化查询）。
+pub async fn reward_campaign_progress (client: &Client, campaign_id: &str) -> Result<RewardCampaignProgress, TwitchError> {
+    let query = r#"query RCProgress($id: ID!) {
+  dropsCampaign(id: $id) {
+    id
+    name
+    status
+    startAt
+    endAt
+    rewardGroups {
+      id
+      name
+      progressCriteria {
+        categories { id displayName }
+        requirementType
+        requirements { minutesWatched subs turboSubs }
+        repeatableConfig { repeatableTimes shouldCompleteAllRepeatsToEarn }
+      }
+      rewards { id name thumbnailURL distributionType isAccountConnected accountLinkURL }
+      self { status currentMinutesWatched currentSubs currentTurboSubs grantCount nextEligibleAt currentWindow { expiresAt } }
+    }
+  }
+}"#;
+    let gql = GQLOperation::new("RCProgress")
+        .with_variables(json!({ "id": campaign_id }))
+        ._with_query(query);
+    let gql = client.post(gql_url()).json(&gql).send().await?;
+    check_response_error(&gql).await?;
+    let gql: Value = gql.json().await?;
+    let camp = get_value_from_vec(gql, &["data", "dropsCampaign"])?;
+    let progress: RewardCampaignProgress = serde_json::from_value(camp)?;
+    Ok(progress)
+}
+
+/// 某个奖励活动当前正在参与（且正在直播）的频道列表。
+pub async fn reward_participating_channels (client: &Client, campaign_id: &str, first: u64) -> Result<Vec<RewardParticipant>, TwitchError> {
+    let query = r#"query DropsCampaignParticipatingStreams($campaignID: ID!, $first: Int) {
+  dropsCampaignParticipatingChannels(campaignID: $campaignID, first: $first) {
+    totalCount
+    isSitewide
+    pageInfo { hasNextPage endCursor }
+    edges {
+      node {
+        id
+        login
+        displayName
+        stream { id title viewersCount }
+      }
+    }
+  }
+}"#;
+    let gql = GQLOperation::new("DropsCampaignParticipatingStreams")
+        .with_variables(json!({ "campaignID": campaign_id, "first": first }))
+        ._with_query(query);
+    let gql = client.post(gql_url()).json(&gql).send().await?;
+    check_response_error(&gql).await?;
+    let gql: Value = gql.json().await?;
+    let edges = get_value_from_vec(gql, &["data", "dropsCampaignParticipatingChannels", "edges"])?;
+    let mut out = Vec::new();
+    if let Some(arr) = edges.as_array() {
+        for edge in arr {
+            if let Some(node) = edge.get("node") {
+                if let Ok(p) = serde_json::from_value::<RewardParticipant>(node.clone()) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 观看某个频道时，该频道下所有奖励活动的当前账号进度（含奖励组 self 状态）。
+pub async fn channel_reward_progress (client: &Client, channel_id: &str) -> Result<Vec<RewardCampaignProgress>, TwitchError> {
+    let gql = GQLOperation::new("DropChannelCampaignsProgress")
+        .with_extensions("723272b344f9179ac5e7e14ac425b4f3438867c69a6634e061908e6c4ef60e66")
+        .with_variables(json!({
+            "channelID": channel_id
+        }));
+    let gql = client.post(gql_url()).json(&gql).send().await?;
+    check_response_error(&gql).await?;
+    let gql: Value = gql.json().await?;
+    let list = get_value_from_vec(gql, &["data", "channelDropCampaignsProgress"])?;
+    let out: Vec<RewardCampaignProgress> = serde_json::from_value(list)?;
+    Ok(out)
+}

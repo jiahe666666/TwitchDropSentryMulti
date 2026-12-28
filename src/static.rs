@@ -1,6 +1,6 @@
 use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::Arc, time::Duration};
 
-use tokio::{sync::Mutex, time::sleep};
+use tokio::{sync::{Mutex, Notify}, time::sleep};
 use twitch_gql_rs::{TwitchClient, structs::{Channels, GameDirectory}};
 
 #[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
@@ -19,6 +19,10 @@ pub struct AppState {
     pub default_channels: Mutex<HashMap<String, HashSet<GameDirectory>>>,
     pub allow_channels: Mutex<HashMap<String, HashSet<Channels>>>,
     pub campaign_priority: Mutex<HashMap<String, u32>>,
+    /// 新版奖励活动当前指定的观看频道（channel_id 集合）；这些频道不会被 drop_sync 当作无掉宝释放
+    pub reward_targets: Mutex<HashSet<String>>,
+    /// 奖励活动调度器唤醒 update_stream 重新计算频道优先级
+    pub reward_notify: Notify,
     pub cache_path: std::sync::OnceLock<PathBuf>,
 }
 

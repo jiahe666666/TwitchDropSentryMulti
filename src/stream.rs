@@ -110,8 +110,11 @@ pub async fn filter_streams (client: Arc<TwitchClient>, campaigns_arc: Arc<Mutex
                 let campaigns = campaigns_arc.lock().await.clone();
                 for campaign_queue in campaigns.iter() {
                     for campaign in campaign_queue {
-                        let allow_channels = state.allow_channels.lock().await;
-                        if let Some(channels) = allow_channels.get(&campaign.id) {
+                        let allow_snapshot: Option<Vec<Channels>> = {
+                            let allow = state.allow_channels.lock().await;
+                            allow.get(&campaign.id).map(|s| s.iter().cloned().collect())
+                        };
+                        if let Some(channels) = allow_snapshot {
                             for channel in channels {
                                 if to_add.len() + count  >= MAX_TOPICS {
                                     break;
@@ -137,7 +140,6 @@ pub async fn filter_streams (client: Arc<TwitchClient>, campaigns_arc: Arc<Mutex
                                 }
                             }
                         } else {
-                            let mut default_channels = state.default_channels.lock().await;
                             let slug = match client.get_slug(&campaign.game.displayName).await {
                                 Ok(slug) => slug,
                                 Err(e) => {
@@ -153,7 +155,10 @@ pub async fn filter_streams (client: Arc<TwitchClient>, campaigns_arc: Arc<Mutex
                                 }
                             };
                             let game_directory: HashSet<GameDirectory> = game_directory.into_iter().collect();
-                            default_channels.insert(campaign.id.clone(), game_directory.clone());
+                            {
+                                let mut default_channels = state.default_channels.lock().await;
+                                default_channels.insert(campaign.id.clone(), game_directory.clone());
+                            }
 
                             for channel in &game_directory {
                                 if to_add.len() + count >= MAX_TOPICS {
@@ -180,7 +185,6 @@ pub async fn filter_streams (client: Arc<TwitchClient>, campaigns_arc: Arc<Mutex
                                 }
 
                             }
-                            drop(default_channels);
                         }
 
                         if to_add.len() + count >= MAX_TOPICS {
@@ -355,6 +359,8 @@ async fn send_now_watched (mut stream_candidates_rx: Receiver<BinaryHeap<Priorit
                 let watch = stream_candidates_rx.borrow().clone();
                     if let Some(max) = watch.peek() {
                         debug!("推送观看频道：{}", max.name.channel_login);
+                        // 清掉上一个频道遗留的 notify 许可，避免新频道刚推送就被当作"看完"删掉
+                        while tokio::time::timeout(Duration::from_millis(5), notify.notified()).await.is_ok() {}
                         if let Err(e) = tx_now_watch.send(Some(Channel { channel_id: max.name.channel_id.to_string(), channel_login: max.name.channel_login.to_string() })) {
                             error!("推送观看频道 {} 失败：{e}", max.name.channel_login);
                         };
@@ -386,6 +392,7 @@ async fn send_now_watched (mut stream_candidates_rx: Receiver<BinaryHeap<Priorit
 
 const ALLOW_TIER: u32 = 10_000;
 const DEFAULT_TIER: u32 = 0;
+const REWARD_TIER: u32 = 100_000;
 
 pub async fn update_stream (tx_now_watch: tokio::sync::watch::Sender<Option<Channel>>, notify: Arc<Notify>, state: Arc<AppState>) {
     tokio::spawn(async move {
@@ -412,13 +419,18 @@ pub async fn update_stream (tx_now_watch: tokio::sync::watch::Sender<Option<Chan
         });
 
         loop {
-            let channel_pool = state.channel_pool.lock().await;
-            let allow_channels = state.allow_channels.lock().await;
-            let default_channels = state.default_channels.lock().await;
-            let campaign_priority = state.campaign_priority.lock().await;
+            // 用快照而不是持有 Mutex 守卫，避免 45 秒等待期间阻塞奖励调度器/其他任务修改频道池
+            let channel_pool = state.channel_pool.lock().await.clone();
+            let allow_channels = state.allow_channels.lock().await.clone();
+            let default_channels = state.default_channels.lock().await.clone();
+            let campaign_priority = state.campaign_priority.lock().await.clone();
 
-            if channel_pool.is_empty() || (allow_channels.is_empty() && default_channels.is_empty()) {
-                sleep(Duration::from_secs(UPDATE_TIME)).await;
+            let has_reward_target = !state.reward_targets.lock().await.is_empty();
+            if channel_pool.is_empty() || (allow_channels.is_empty() && default_channels.is_empty() && !has_reward_target) {
+                tokio::select! {
+                    _ = sleep(Duration::from_secs(UPDATE_TIME)) => {},
+                    _ = state.reward_notify.notified() => {},
+                }
                 continue;
             }
 
@@ -445,7 +457,17 @@ pub async fn update_stream (tx_now_watch: tokio::sync::watch::Sender<Option<Chan
             }
             
             let mut new_heap: BinaryHeap<Priority> = BinaryHeap::new();
+            let reward_targets = state.reward_targets.lock().await.clone();
             for channel in channel_pool.iter() {
+                let is_reward = reward_targets.contains(&channel.channel_id);
+                if is_reward {
+                    // 奖励活动目标频道：优先级最高，且不受 watched 限制（同一频道可能服务多个奖励活动）
+                    new_heap.push(Priority {
+                        priority: REWARD_TIER,
+                        name: channel.clone(),
+                    });
+                    continue;
+                }
                 if watched.contains(channel) {
                     continue;
                 }
@@ -488,7 +510,10 @@ pub async fn update_stream (tx_now_watch: tokio::sync::watch::Sender<Option<Chan
                     Duration::from_secs(UPDATE_TIME)
                 };
 
-                sleep(pause).await;
+                tokio::select! {
+                    _ = sleep(pause) => {},
+                    _ = state.reward_notify.notified() => {},
+                }
                 continue;
             }
             
@@ -496,7 +521,10 @@ pub async fn update_stream (tx_now_watch: tokio::sync::watch::Sender<Option<Chan
             old_channel_pool = channel_pool.clone();
             let _ = stream_candidates_tx.send(new_heap);
 
-            sleep(Duration::from_secs(UPDATE_TIME)).await;
+            tokio::select! {
+                _ = sleep(Duration::from_secs(UPDATE_TIME)) => {},
+                _ = state.reward_notify.notified() => {},
+            }
         }
     });
 }

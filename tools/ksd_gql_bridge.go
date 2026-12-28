@@ -34,6 +34,7 @@ var (
 	proxyURL string
 	debugLog bool
 	clientPool sync.Pool
+	reqSem     = make(chan struct{}, 24)
 	nReq      atomic.Int64
 	nErr      atomic.Int64
 )
@@ -76,6 +77,8 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	defer clientPool.Put(ci)
+	reqSem <- struct{}{}
+	defer func() { <-reqSem }()
 	nReq.Add(1)
 
 	host := r.Header.Get("X-Bridge-Host")
