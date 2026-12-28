@@ -1,48 +1,48 @@
 # 🚀 DropSentry
-[![Discord](https://img.shields.io/discord/1437005378750775359?style=for-the-badge&logo=discord&label=Join%20Discord)](https://discord.gg/7H7n4RPtJG)
+[![Discord](https://img.shields.io/discord/1437005378750775359?style=for-the-badge&logo=discord&label=加入Discord)](https://discord.gg/7H7n4RPtJG)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Rust](https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![Version](https://img.shields.io/badge/Version-1.0.8-success?style=for-the-badge)](https://github.com/this-is-really/TwitchDropSentryMulti/releases)
 
-**Next-level multi-account Twitch Drops farmer.**
-Watch streams and claim time-based drops **for all your accounts at once** - completely hands-free, blazing fast, and extremely lightweight.
+**新一代 Twitch 掉宝多账号挂机工具。**
+同时为**所有账号**观看直播并领取限时掉宝——全自动、极速、轻量。
 
 ---
 > [!IMPORTANT]
-> **DropSentry 1.0.8 - improved drop claiming and stability**
+> **DropSentry 1.0.8 —— 掉宝领取更可靠、运行更稳定**
 >
-> This release focuses on more reliable drop claiming, better error handling, and updated dependencies for smoother farming.
+> 本版本重点优化了掉宝领取成功率、错误处理，并升级了依赖，挂机更流畅。
 >
-> Use `--debug` for full runtime diagnostics and bug reports
+> 排查问题请使用 `--debug` 查看完整运行时日志
 
-## ✨ Why DropSentry Stands Out
-- **True multi-account support** - run as many Twitch accounts as you want simultaneously
-- **Smart game priority system** - just list your games; the higher in the file, the higher the priority
-- **Proxy support** - dedicated proxy list for maximum privacy and safety
-- **Discord Webhook notifications** - real-time alerts for drop claims, farming status and more
-- **Automatic account validation** - dead accounts are detected and cleaned up automatically
-- **Autostart + fully customizable config**
-- **Beautiful real-time UI** with per-account progress bars
-- **Auto-claim + anti-duplicate protection**
-- **Lightweight & fast** - pure Rust, no browser, no bloat
+## ✨ 为什么选择 DropSentry
+- **真正的多账号支持**——想同时挂多少个 Twitch 账号都可以
+- **智能游戏优先级**——只需在文件里列出游戏，越靠上优先级越高
+- **代理支持**——每个账号可配独立代理，隐私更安全
+- **Discord Webhook 通知**——掉宝领取、挂机状态实时推送
+- **自动账号体检**——失效账号自动检测并隔离清理
+- **开机自启 + 配置全可定制**
+- **精美实时界面**，每个账号独立进度条
+- **自动领取 + 防重复领取**
+- **轻量极速**——纯 Rust，无浏览器，无臃肿
 
-![DropSentry Interface](assets/bars.gif)
+![DropSentry 界面](assets/bars.gif)
 
-**This is the evolved multi-account fork** of the original [TwitchDropSentry](https://github.com/this-is-really/TwitchDropSentry), built for real drop farmers.
+**本项目是原版 [TwitchDropSentry](https://github.com/this-is-really/TwitchDropSentry) 的多账号进化分支**，为真正的掉宝农场主打造。
 
-## 🚀 Quick Start (30 seconds)
-1. Download the latest release from [Releases](https://github.com/this-is-really/TwitchDropSentryMulti/releases)
-2. **Windows**: simply run `twitchdrops_miner.exe`  
-   **Linux**: first make the binary executable with  
+## 🚀 快速上手（30 秒）
+1. 从 [Releases](https://github.com/this-is-really/TwitchDropSentryMulti/releases) 下载最新版本
+2. **Windows**：直接双击运行 `twitchdrops_miner.exe`  
+   **Linux**：先赋予执行权限  
    ```bash
    chmod +x twitchdrops_miner-linux-x86_64
    ```
-   then run `./twitchdrops_miner-linux-x86_64`
-3. Log in to all your accounts (sessions are saved automatically)
-4. Done - the tool will create the `lists/` folder (if it doesn't exist) and start farming right away
+   再运行 `./twitchdrops_miner-linux-x86_64`
+3. 登录你的所有账号（会话会自动保存）
+4. 完成——工具会自动创建 `lists/` 文件夹并立即开始挂机
 
-## ⚙️ Configuration (since 1.0.1)
-All settings are now in one clean file:  
+## ⚙️ 配置说明（1.0.1 起）
+所有设置都集中在一个文件里：  
 **`data/config.json`**
 
 ```json
@@ -54,12 +54,12 @@ All settings are now in one clean file:
 }
 ```
 
-### Discord Webhook Support (since 1.0.1)
-- New field: **`discord_webhook_url`**
-- Paste your Discord Webhook URL to enable notifications.
-- If left empty (`""`), notifications will be completely disabled.
+### Discord Webhook 推送（1.0.1 起）
+- 新增字段：**`discord_webhook_url`**
+- 粘贴你的 Discord Webhook 地址即可开启通知。
+- 留空（`""`）则完全关闭通知。
 
-**Example with webhook enabled:**
+**开启推送示例：**
 ```json
 {
   "games_path": "./lists/games.txt",
@@ -69,22 +69,22 @@ All settings are now in one clean file:
 }
 ```
 
-**Notifications preview:**  
-![Webhook notifications](assets/webhook.png)
+**通知预览：**  
+![Webhook 通知](assets/webhook.png)
 
-### Account Validation (since in 1.0.4)
-- DropSentry checks the health of every account on startup and periodically while farming.
-- A real request is sent to Twitch for each account - if Twitch responds with an error (ban, expired session, invalid credentials), the account is flagged as invalid.
-- Invalid accounts are automatically moved to the **`delete_accounts/`** folder, so your active accounts list stays clean without any manual intervention.
-- Farming continues uninterrupted for all remaining valid accounts.
+### 账号有效性检查（1.0.4 起）
+- DropSentry 会在启动时及挂机过程中检查每个账号的健康状态。
+- 对每个账号向 Twitch 发起真实请求——若返回错误（封禁、会话过期、凭证无效），即判定为失效账号。
+- 失效账号会自动移入 **`delete_accounts/`** 文件夹，活跃账号列表保持干净，无需手动清理。
+- 其余有效账号的挂机不受影响、继续进行。
 
-### What the program does automatically
-- On first launch it creates the `lists/` folder and the necessary files inside
-- You can point it to your own custom paths if you prefer
-- The `discord_webhook_url` field is automatically added to existing configs
-- Dead/invalid accounts are detected and moved to `delete_accounts/` automatically
+### 程序会自动完成的事
+- 首次启动自动创建 `lists/` 文件夹及所需文件
+- 也可自行指定自定义路径
+- 老配置会自动补上 `discord_webhook_url` 字段
+- 失效账号自动检测并移入 `delete_accounts/`
 
-### `lists/games.txt` (priority from top to bottom)
+### `lists/games.txt`（越靠上优先级越高）
 ```txt
 THE FINALS
 Marvel Rivals
@@ -92,71 +92,71 @@ Warhammer 40,000: Darktide
 Rust
 Valorant
 ```
-**The higher the game is in the list - the higher its priority.**  
-The tool will first try to find a stream for the top game, then the next, and so on.
+**游戏在列表中越靠上，优先级越高。**  
+工具会先为排第一的游戏找直播间，再依次往下找。
 
-### `lists/proxies.txt` (one proxy per line)
+### `lists/proxies.txt`（每行一个代理）
 ```txt
 socks5://user:pass@123.45.67.89:1080
 http://192.168.0.1:8080
 socks5://2esfs:323e@192.168.0.1:8000
 ```
-Fully supports HTTP and SOCKS5 (with or without authentication).
+完整支持 HTTP 与 SOCKS5（可带或不带账号密码）。
 
-## How It Works
-1. Logs into **all** configured Twitch accounts
-2. Validates each account's health via the Twitch API and quarantines dead ones
-3. Fetches current Drop campaigns
-4. For each account picks the highest-priority eligible game
-5. Finds the best live stream for that game (or waits patiently if none is live yet)
-6. Emulates real viewing via official Twitch GQL
-7. Shows beautiful real-time progress for every account
-8. Automatically claims drops and saves history to prevent duplicates
-9. Sends Discord webhook notifications when configured
+## 工作原理
+1. 登录**所有**已配置的 Twitch 账号
+2. 通过 Twitch API 校验每个账号健康度，隔离失效账号
+3. 拉取当前掉宝活动
+4. 为每个账号挑选最高优先级的符合条件游戏
+5. 为该游戏寻找最优直播间（没开播就耐心等待）
+6. 通过官方 Twitch GQL 模拟真实观看
+7. 每个账号实时显示精美进度
+8. 自动领取掉宝并记录历史防重复
+9. 已配置时推送 Discord Webhook 通知
 
-## 📥 Pre-built Binaries & Builds
+## 📥 预编译版本
 
-DropSentry provides **official pre-compiled binaries** for all major platforms.  
-All builds are available on the [Releases page](https://github.com/this-is-really/TwitchDropSentryMulti/releases).
+DropSentry 为主流平台提供**官方预编译二进制**。  
+全部构建见 [Releases 页面](https://github.com/this-is-really/TwitchDropSentryMulti/releases)。
 
-### Supported Platforms
+### 支持的平台
 
-| Operating System       | Architecture              | Binary Name                                      | Notes |
+| 操作系统       | 架构              | 文件名                                      | 说明 |
 |------------------------|---------------------------|--------------------------------------------------|-------|
-| **Windows**            | x86_64                    | `twitchdrops_miner-windows-x86_64.exe`          | Double-click to run |
-| **Linux**              | x86_64                    | `twitchdrops_miner-linux-x86_64`                | Requires `chmod +x` |
-| **Linux**              | aarch64 (ARM64)           | `twitchdrops_miner-linux-aarch64`               | Requires `chmod +x` |
-| **macOS**              | Apple Silicon (aarch64)   | `twitchdrops_miner-macos-aarch64`               | Requires `chmod +x` |
-| **macOS**              | Intel (x86_64)            | `twitchdrops_miner-macos-x86_64`                | Requires `chmod +x` |
+| **Windows**            | x86_64                    | `twitchdrops_miner-windows-x86_64.exe`          | 双击运行 |
+| **Linux**              | x86_64                    | `twitchdrops_miner-linux-x86_64`                | 需 `chmod +x` |
+| **Linux**              | aarch64 (ARM64)           | `twitchdrops_miner-linux-aarch64`               | 需 `chmod +x` |
+| **macOS**              | Apple Silicon (aarch64)   | `twitchdrops_miner-macos-aarch64`               | 需 `chmod +x` |
+| **macOS**              | Intel (x86_64)            | `twitchdrops_miner-macos-x86_64`                | 需 `chmod +x` |
 
-**Quick command for Linux / macOS:**
+**Linux / macOS 一键赋权：**
 ```bash
 chmod +x twitchdrops_miner-*
 ```
 
-## 💾 Data & Security
-All sessions and data are stored as plain JSON files in the `data/` folder.  
-**Recommendation:** Use farming-only accounts and always enable proxies.  
-We are not responsible for bans or data leaks - use at your own risk.
+## 💾 数据与安全
+所有会话与数据均以明文 JSON 存放在 `data/` 文件夹。  
+**建议：** 使用专用挂机小号，并务必配置代理。  
+封号或数据泄露风险自负。
 
-## 🐞 Bug Reports
-Found a bug (critical or minor)? Open an **Issue** right away.  
-Every report helps make the project even better.
+## 🐞 反馈 Bug
+发现 Bug（严重或轻微）请立即提 **Issue**。  
+每一条反馈都会让项目变得更好。
 
-## 🛠️ Debug Mode (`--debug`)
-- Run the binary with `--debug` to enable verbose diagnostic logging for startup, account validation, stream watching, and drop retrieval.
-- This mode is the best way to capture full runtime details when troubleshooting.
-- When reporting an issue, include:
-  - the full `--debug` console output
-  - the exact command you used
-  - any relevant `data/config.json` settings
-  - files moved to `delete_accounts/`
+## 🛠️ 调试模式（`--debug`）
+- 以 `--debug` 运行可输出启动、账号校验、观看、掉宝拉取的详细诊断日志。
+- 排查问题时最推荐的采集方式。
+- 提 Issue 时请附上：
+  - 完整的 `--debug` 控制台输出
+  - 你执行的确切命令
+  - 相关的 `data/config.json` 设置
+  - 被移入 `delete_accounts/` 的文件情况
 
-## ⭐ Support the Project
-If DropSentry is helping you farm drops, please drop a **star** ⭐  
-It’s the best motivation to keep pushing updates.
+## ⭐ 支持本项目
+如果 DropSentry 帮你刷到了掉宝，欢迎点个 **star** ⭐  
+这是持续更新的最大动力。
 
-## ❤️ Support the Developer
+## ❤️ 赞助开发者
 <div align="center">
   <a href="https://www.donationalerts.com/r/this_is_really">
     <img src="https://www.donationalerts.com/img/brand/donationalerts.svg" height="45">
@@ -168,6 +168,6 @@ It’s the best motivation to keep pushing updates.
 </div>
 
 ---
-**Made with ❤️ for the Twitch community**  
-**License:** [MIT](LICENSE)  
-**Version:** 1.0.8
+**用 ❤️ 献给 Twitch 社区**  
+**许可证：** [MIT](LICENSE)  
+**版本：** 1.0.8

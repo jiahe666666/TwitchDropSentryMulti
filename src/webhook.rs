@@ -24,12 +24,12 @@ pub async fn webhook_message_worker(wh_url: String, mut info_rx: Receiver<Webhoo
         match Proxy::all(proxy_str) {
             Ok(p) => {
                 Client::builder().proxy(p).build().unwrap_or_else(|e| {
-                    error!("Failed to build client with proxy: {}", e);
+                    error!("使用代理构建客户端失败：{}", e);
                     Client::new()
                 })
             },
             Err(e) => {
-                error!("Proxy error {}: {}", proxy_str, e);
+                error!("代理错误 {}：{}", proxy_str, e);
                 Client::new()
             }
         }
@@ -46,39 +46,39 @@ pub async fn webhook_message_worker(wh_url: String, mut info_rx: Receiver<Webhoo
                 "username": "TwitchDropSentryMulti",
                 "avatar_url": "https://assets.twitch.tv/assets/mobile_android-d0b749d8e88afd01abd6.png",
                 "embeds": [{
-                    "title": "🎮 Twitch Drops Farming Update",
+                    "title": "🎮 Twitch 掉宝挂机进度更新",
                     "color": 10181046,
                     "timestamp": chrono::Utc::now().to_rfc3339(),
                     "thumbnail": { "url": info.game_avatar_url },
                     "fields": [
                         { 
-                            "name": "Account", 
+                            "name": "账号", 
                             "value": format!("`{}`", info.twitch_name), 
                             "inline": true 
                         },
                         { 
-                            "name": "Game", 
+                            "name": "游戏", 
                             "value": info.game_name, 
                             "inline": true 
                         },
                         { 
-                            "name": "Streamer", 
+                            "name": "主播", 
                             "value": format!("`{}`", info.streamer_name), 
                             "inline": true 
                         },
                         { 
-                            "name": "Drop Progress", 
+                            "name": "掉宝进度", 
                             "value": format!("{} **{}%** • {}", progress_bar, info.progress_percent, info.progress_text), 
                             "inline": false 
                         },
                         { 
-                            "name": "Status", 
+                            "name": "状态", 
                             "value": info.status, 
                             "inline": false 
                         }
                     ],
                     "footer": { 
-                        "text": "TwitchDropSentryMulti • Live Update" 
+                        "text": "TwitchDropSentryMulti • 实时更新" 
                     }
                 }]
             });
@@ -86,7 +86,7 @@ pub async fn webhook_message_worker(wh_url: String, mut info_rx: Receiver<Webhoo
             if let Some(msg_id) = account_messages.get(&info.twitch_name) {
                 let edit_url = format!("{}/messages/{}", wh_url, msg_id);
                 if let Err(e) = client.patch(edit_url).json(&payload).send().await {
-                    error!("Failed to edit message: {}", e);
+                    error!("编辑消息失败：{}", e);
                 }
             } else {
                 let post_url = format!("{}?wait=true", wh_url);
@@ -97,14 +97,14 @@ pub async fn webhook_message_worker(wh_url: String, mut info_rx: Receiver<Webhoo
                                 if let Some(id) = json_resp.get("id").and_then(|v| v.as_str()) {
                                     account_messages.insert(info.twitch_name.clone(), id.to_string());
                                 } else {
-                                    error!("Failed to get message ID from response");
+                                    error!("无法从响应中获取消息 ID");
                                 }
                             } else {
-                                error!("Failed to parse JSON response");
+                                error!("解析 JSON 响应失败");
                             }
                         }
                     },
-                    Err(e) => error!("Failed to send webhook message: {}", e)
+                    Err(e) => error!("发送 Webhook 消息失败：{}", e)
                 }
             }
         }

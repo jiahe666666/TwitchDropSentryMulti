@@ -18,7 +18,7 @@ async fn open_lines (path: &str) -> Result<Lines<BufReader<File>>, Box<dyn Error
     let file = match fs::File::open(path).await {
         Ok(f) => f,
         Err(e) => {
-            tracing::error!("Failed to read file at: '{}'", path.display());
+            tracing::error!("读取文件失败：'{}'", path.display());
             return Err(e)?;
         }
     };
@@ -37,22 +37,22 @@ const ASCII_BANNER: &str = include_str!("../assets/ascii.txt");
 impl Config {
     pub async fn first_time_setup (&mut self) -> Result<(), Box<dyn Error>> {
         print_section(ASCII_BANNER);
-        print_section("Autostart");
-        let autostart_question = dialoguer::Confirm::new().with_prompt("▸ Start automatically on login?").default(false).interact()?;
-        print_section("Discord Webhook");
-        let webhook_url: String = dialoguer::Input::new().with_prompt("▸ Webhook URL (optional, Enter to skip)").allow_empty(true).interact_text()?;
+        print_section("开机自启");
+        let autostart_question = dialoguer::Confirm::new().with_prompt("▸ 是否登录后自动启动？").default(false).interact()?;
+        print_section("Discord 通知");
+        let webhook_url: String = dialoguer::Input::new().with_prompt("▸ Webhook 地址（可选，直接回车跳过）").allow_empty(true).interact_text()?;
         
-        //proxies list input
-        print_section("Proxies");
+        //代理列表输入
+        print_section("代理设置");
         let mut proxies_vec = Vec::new();
         loop {
-            let proxy: String = dialoguer::Input::new().with_prompt("▸ Add proxy (Enter to finish)").allow_empty(true).validate_with(|input: &String| {
+            let proxy: String = dialoguer::Input::new().with_prompt("▸ 添加代理（回车结束）").allow_empty(true).validate_with(|input: &String| {
                 let trimmed = input.trim();
                 if trimmed.is_empty() {
                     return Ok(());
                 }
                 if proxies_vec.contains(&trimmed.to_string()) {
-                    Err("This proxy is already in the list.")
+                    Err("该代理已在列表中。")
                 } else {
                     Ok(())
                 }
@@ -63,15 +63,15 @@ impl Config {
             proxies_vec.push(proxy);
         }
 
-        //games list input
-        print_section("Game priority list");
+        //游戏列表输入
+        print_section("游戏优先级列表");
         let mut games_vec: VecDeque<String> = VecDeque::new();
         
         loop {
             let prompt = if games_vec.is_empty() {
-                "▸ First game (Enter to skip)".to_string()
+                "▸ 第一个游戏（回车跳过）".to_string()
             } else {
-                format!("▸ #{}", games_vec.len() + 1)
+                format!("▸ 第 #{} 个游戏", games_vec.len() + 1)
             };
             let game: String = dialoguer::Input::new().with_prompt(prompt).allow_empty(true).validate_with(|input: &String| {
                 let trimmed = input.trim();
@@ -81,7 +81,7 @@ impl Config {
                 }
 
                 if games_vec.contains(&trimmed.to_string()) {
-                    Err("This game is already in the list.")
+                    Err("该游戏已在列表中。")
                 } else {
                     Ok(())
                 }
@@ -103,7 +103,7 @@ impl Config {
     pub fn configure_autostart (&self) -> Result<(), Box<dyn Error>> {
         let app_path = {
             let path = env::current_exe()?;
-            path.to_str().ok_or("Unable to convert executable path to string")?.to_string()
+            path.to_str().ok_or("无法将可执行文件路径转换为字符串")?.to_string()
         };
         let auto = AutoLaunchBuilder::new()
             .set_app_name("TwitchDropSentry")

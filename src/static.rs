@@ -25,7 +25,7 @@ pub struct AppState {
 #[macro_export]
 macro_rules! retry {
     ($func:expr) => {
-        retry_backup(|| $func).await.expect("Retry failed after MAX_ATTEMPTS attempts")
+        retry_backup(|| $func).await.expect("重试超过最大次数仍失败")
     };
 }
 
@@ -57,13 +57,13 @@ where
             let handle = tokio::spawn(make_future());
             match handle.await {
                 Ok(()) => {
-                    tracing::warn!("Task '{name}' exited unexpectedly (it should run forever). Restarting in {}s...", restart_delay.as_secs());
+                    tracing::warn!("任务 '{name}' 意外退出（本应常驻运行），{} 秒后重启……", restart_delay.as_secs());
                 }
                 Err(join_err) if join_err.is_panic() => {
-                    tracing::error!("Task '{name}' panicked: {join_err}. Restarting in {}s...", restart_delay.as_secs());
+                    tracing::error!("任务 '{name}' 发生 panic：{join_err}，{} 秒后重启……", restart_delay.as_secs());
                 }
                 Err(join_err) => {
-                    tracing::warn!("Task '{name}' was cancelled: {join_err}");
+                    tracing::warn!("任务 '{name}' 已被取消：{join_err}");
                     return;
                 }
             }

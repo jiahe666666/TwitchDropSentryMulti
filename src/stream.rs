@@ -25,7 +25,7 @@ async fn check_channel_stream(client: Arc<TwitchClient>, channel: Channel) -> Op
         Ok(drops) if drops.viewerDropCampaigns.is_some() => Some(channel),
         Ok(_) => None,
         Err(e) => {
-            error!("Failed to get available drops for channel {}: {}", channel.channel_login, e);
+            error!("获取频道 {} 的可参与掉宝失败：{}", channel.channel_login, e);
             None
         }
     }
@@ -43,7 +43,7 @@ pub async fn filter_streams (client: Arc<TwitchClient>, campaigns_arc: Arc<Mutex
             let campaign_details = match client.get_campaign_details(&campaign.id).await {
                 Ok(details) => details,
                 Err(e) => {
-                    error!("Failed to fetch campaign details for {}: {e}", campaign.id);
+                    error!("获取活动 {} 的详情失败：{e}", campaign.id);
                     continue;
                 }
             };
@@ -62,7 +62,7 @@ pub async fn filter_streams (client: Arc<TwitchClient>, campaigns_arc: Arc<Mutex
                 let game_directory = match client.get_game_directory(&campaign_details.game.slug, 30, true).await {
                     Ok(directory) => directory,
                     Err(e) => {
-                        error!("Failed to fetch game directory for {}: {e}", campaign_details.game.slug);
+                        error!("获取游戏分区 {} 的直播列表失败：{e}", campaign_details.game.slug);
                         continue;
                     }
                 };
@@ -97,8 +97,8 @@ pub async fn filter_streams (client: Arc<TwitchClient>, campaigns_arc: Arc<Mutex
     let mut channel_pool_lock = state.channel_pool.lock().await;
     *channel_pool_lock = channel_pool;
     drop(channel_pool_lock);
-    debug!("Drop channel_pool updated with {} channels", state.channel_pool.lock().await.len());
-    spawn_ws(client.access_token.clone().expect("Access token is required"), state.clone()).await;
+    debug!("掉宝频道池已更新，共 {} 个频道", state.channel_pool.lock().await.len());
+    spawn_ws(client.access_token.clone().expect("缺少 Access Token"), state.clone()).await;
 
     tokio::spawn(async move {
         loop {
@@ -127,7 +127,7 @@ pub async fn filter_streams (client: Arc<TwitchClient>, campaigns_arc: Arc<Mutex
                                     let available_drops = match client.get_available_drops_for_channel(&channel.id).await {
                                         Ok(drops) => drops,
                                         Err(e) => {
-                                            error!("Failed to fetch available drops for {}: {e}", channel.name);
+                                            error!("获取 {} 的可参与掉宝失败：{e}", channel.name);
                                             continue;
                                         }
                                     };
@@ -141,14 +141,14 @@ pub async fn filter_streams (client: Arc<TwitchClient>, campaigns_arc: Arc<Mutex
                             let slug = match client.get_slug(&campaign.game.displayName).await {
                                 Ok(slug) => slug,
                                 Err(e) => {
-                                    error!("Failed to fetch game slug for {}: {e}", campaign.game.displayName);
+                                    error!("获取游戏 {} 的 slug 失败：{e}", campaign.game.displayName);
                                     continue;
                                 }
                             };
                             let game_directory = match client.get_game_directory(&slug, 30, true).await {
                                 Ok(directory) => directory,
                                 Err(e) => {
-                                    error!("Failed to fetch game directory for {}: {e}", slug);
+                                    error!("获取游戏分区 {} 的直播列表失败：{e}", slug);
                                     continue;
                                 }
                             };
@@ -170,7 +170,7 @@ pub async fn filter_streams (client: Arc<TwitchClient>, campaigns_arc: Arc<Mutex
                                     let available_drops = match client.get_available_drops_for_channel(&channel.broadcaster.id).await {
                                         Ok(drops) => drops,
                                         Err(e) => {
-                                            error!("Failed to fetch available drops for {}: {e}", channel.broadcaster.login);
+                                            error!("获取 {} 的可参与掉宝失败：{e}", channel.broadcaster.login);
                                             continue;
                                         }
                                     };
@@ -201,20 +201,20 @@ pub async fn filter_streams (client: Arc<TwitchClient>, campaigns_arc: Arc<Mutex
                 }
                 drop(channel_pool_lock);
             }
-            debug!("Drop channel_pool_lock");
+            debug!("频道池定时补充检查完成");
             sleep(Duration::from_secs(UPDATE_TIME)).await
         }
     });
 }
 
-//ws_logick
+// WebSocket 逻辑
 async fn spawn_ws (auth_token: String, state: Arc<AppState>) {
     tokio::spawn(async move {
         loop {
             let (ws_stream, _) = match connect_async(WS_URL).await {
                 Ok(stream) => stream,
                 Err(e) => {
-                    error!("Failed to connect to WebSocket: {e}. Retrying in 30 seconds...");
+                    error!("WebSocket 连接失败：{e}，30 秒后重试……");
                     sleep(Duration::from_secs(30)).await;
                     continue;
                 }
@@ -236,9 +236,9 @@ async fn spawn_ws (auth_token: String, state: Arc<AppState>) {
                             "auth_token": auth_token
                         }
                     });
-                    let payload = serde_json::to_string(&payload).expect("json! macro production is guaranteed to be serializable");
+                    let payload = serde_json::to_string(&payload).expect("JSON 构造必然可序列化");
                     let payload = tokio_tungstenite::tungstenite::Message::Text(payload.into());
-                    write.send(payload).await.unwrap_or_else(|e| warn!("Failed to send payload to WebSocket: {e}"));
+                    write.send(payload).await.unwrap_or_else(|e| warn!("向 WebSocket 发送订阅失败：{e}"));
                     send_channels.extend(new_channels);
                 }
 
@@ -251,9 +251,9 @@ async fn spawn_ws (auth_token: String, state: Arc<AppState>) {
                             "auth_token": auth_token
                         }
                     });
-                    let payload = serde_json::to_string(&payload).expect("json! macro production is guaranteed to be serializable");
+                    let payload = serde_json::to_string(&payload).expect("JSON 构造必然可序列化");
                     let payload = tokio_tungstenite::tungstenite::Message::Text(payload.into());
-                    write.send(payload).await.unwrap_or_else(|e| warn!("Failed to send payload to WebSocket: {e}"));
+                    write.send(payload).await.unwrap_or_else(|e| warn!("向 WebSocket 发送取消订阅失败：{e}"));
                     for delete in delete_channels {
                         send_channels.remove(&delete);
                     }
@@ -262,31 +262,31 @@ async fn spawn_ws (auth_token: String, state: Arc<AppState>) {
                 if let Some(msg) = read.next().await {
                     match msg {
                         Ok(Message::Text(text)) => {
-                            debug!("Received WebSocket message: {text}");
+                            debug!("收到 WebSocket 消息：{text}");
                             let json: Value = match serde_json::from_str(&text) {
                                 Ok(v) => v,
                                 Err(e) => {
-                                    error!("Failed to parse JSON text: {e}");
+                                    error!("解析 JSON 文本失败：{e}");
                                     continue;
                                 }
                             };
                             let msg_type = json.get("type").and_then(|t| t.as_str()).unwrap_or("");
                             match msg_type {
                                 "PING" => {
-                                    debug!("Received PING from WebSocket, sending PONG");
+                                    debug!("收到 WebSocket PING，回复 PONG");
                                     let pong = Message::Text("{\"type\":\"PONG\"}".into());
                                     let _ = write.send(pong).await;
                                     continue;
                                 },
                                 "PONG" => {continue;}
                                 "RECONNECT" => {
-                                    warn!("Received RECONNECT from WebSocket, reconnecting...");
+                                    warn!("收到 WebSocket RECONNECT，正在重连……");
                                     break;
                                 },
                                 "RESPONSE" => {
                                     if let Some(err) = json.get("error").and_then(|e| e.as_str()) {
                                         if !err.is_empty() {
-                                            error!("WebSocket RESPONSE error: {err}");
+                                            error!("WebSocket RESPONSE 错误：{err}");
                                         }
                                     }
                                     continue;
@@ -297,7 +297,7 @@ async fn spawn_ws (auth_token: String, state: Arc<AppState>) {
                                         let message_str = data.get("message").and_then(|m| m.as_str()).unwrap_or_default();
                                         if let Ok(message_json) = serde_json::from_str::<Value>(message_str) {
                                             if let Some(viewers) = message_json.get("viewers").and_then(|v| v.as_u64()) {
-                                                debug!("Stream {} has {} viewers", topic, viewers);
+                                                debug!("直播 {} 当前观众数 {}", topic, viewers);
                                                 if viewers == 0 {
                                                     if let Some(id_str) = topic.split('.').last() {
                                                         let mut channel_pool = state.channel_pool.lock().await;
@@ -306,20 +306,20 @@ async fn spawn_ws (auth_token: String, state: Arc<AppState>) {
                                                     }
                                                 }
                                             } else {
-                                                debug!("No viewers field in message for topic {}", topic);
+                                                debug!("主题 {} 的消息中没有 viewers 字段", topic);
                                             }
                                         } else {
-                                            error!("Failed to parse message JSON for topic {}", topic);
+                                            error!("解析主题 {} 的消息 JSON 失败", topic);
                                         }
                                     }
                                 },
-                                _ => { debug!("Received unknown message type: {}", msg_type) }
+                                _ => { debug!("收到未知消息类型：{}", msg_type) }
                             }
                         },
-                        Ok(Message::Ping(ping)) => write.send(Message::Pong(ping)).await.unwrap_or_else(|e| error!("Failed to send PONG to WebSocket: {e}")),
+                        Ok(Message::Ping(ping)) => write.send(Message::Pong(ping)).await.unwrap_or_else(|e| error!("向 WebSocket 发送 PONG 失败：{e}")),
                         Ok(_) => {},
                         Err(e) => {
-                            debug!("WebSocket error: {e}");
+                            debug!("WebSocket 错误：{e}");
                             sleep(Duration::from_secs(UPDATE_TIME)).await;
                             break
                         } 
@@ -354,16 +354,16 @@ async fn send_now_watched (mut stream_candidates_rx: Receiver<BinaryHeap<Priorit
             if stream_candidates_rx.changed().await.is_ok() {
                 let watch = stream_candidates_rx.borrow().clone();
                     if let Some(max) = watch.peek() {
-                        debug!("Send: {}", max.name.channel_login);
+                        debug!("推送观看频道：{}", max.name.channel_login);
                         if let Err(e) = tx_now_watch.send(Some(Channel { channel_id: max.name.channel_id.to_string(), channel_login: max.name.channel_login.to_string() })) {
-                            error!("Failed to send watch update for {}: {e}", max.name.channel_login);
+                            error!("推送观看频道 {} 失败：{e}", max.name.channel_login);
                         };
                         notify.notified().await;
-                        debug!("Notified to claim drops for: {}", max.name.channel_login);
+                        debug!("已通知领取掉宝：{}", max.name.channel_login);
 
                         loop {
                             if let Err(e) = tx_for_delete.send(max.name.clone()) {
-                                error!("Failed to send delete notification for {}: {e}", max.name.channel_login);
+                                error!("发送已看频道 {} 的移除通知失败：{e}", max.name.channel_login);
                                 sleep(Duration::from_secs(5)).await;
                                 continue;
                             } else {
@@ -405,7 +405,7 @@ pub async fn update_stream (tx_now_watch: tokio::sync::watch::Sender<Option<Chan
             loop {
                 if rx_for_delete.changed().await.is_ok() {
                     let channel = rx_for_delete.borrow().clone();
-                    debug!("Channel to delete: {}", channel.channel_login);
+                    debug!("待移除已看频道：{}", channel.channel_login);
                     *channel_to_delete.lock().await = channel;
                 }
             }
@@ -424,7 +424,7 @@ pub async fn update_stream (tx_now_watch: tokio::sync::watch::Sender<Option<Chan
 
             let offline: Vec<Channel> = old_channel_pool.difference(&channel_pool).cloned().collect();
             for ch in offline {
-                debug!("Channel went offline: {}", ch.channel_login);
+                debug!("频道已下播：{}", ch.channel_login);
                 watched.remove(&ch);
             }
 
@@ -439,7 +439,7 @@ pub async fn update_stream (tx_now_watch: tokio::sync::watch::Sender<Option<Chan
                 }
             };
 
-            debug!("Just watched: {}", just_watched.channel_login);
+            debug!("刚看过的频道：{}", just_watched.channel_login);
             if just_watched != Channel::default() {
                 watched.insert(just_watched.clone());
             }
@@ -481,7 +481,7 @@ pub async fn update_stream (tx_now_watch: tokio::sync::watch::Sender<Option<Chan
                 watched.clear();
 
                 let pause = if empty_cycles >= 3 {
-                    warn!("No streams found for 3 cycles, pausing updates for 45 seconds");
+                    warn!("连续 3 轮未找到可看直播，暂停 45 秒后继续");
                     empty_cycles = 0;
                     Duration::from_secs(45)
                 } else {

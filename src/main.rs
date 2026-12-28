@@ -19,41 +19,41 @@ use crate::{config::*, r#static::*, stream::*, webhook::{WebhookSendFormat, webh
 const STREAM_SLEEP: u64 = 59;
 const MAX_COUNT: u64 = 3;
 
-async fn create_client (home_dir: &Path, proxies: &[String], state: &AppState) -> Result<(), Box<dyn Error>> {
-    let random_proxy = proxies.choose(&mut rng()).cloned();
-
-    let client_type = ClientType::android_app();
-    let mut client = TwitchClient::new(&client_type, &random_proxy).await?;
+async fn create_client_inner (home_dir: &Path, random_proxy: &Option<String>, state: &AppState, client_type: &ClientType) -> Result<(), Box<dyn Error>> {
+    let mut client = TwitchClient::new(client_type, random_proxy).await?;
     let mut count = 0;
 
     loop {
         count += 1;
         if count >= MAX_COUNT {
-            warn!("Authentication failed: maximum retry attempts ({MAX_COUNT}) reached.");
+            warn!("认证失败：已达到最大重试次数（{MAX_COUNT}）。");
             return Ok(());
         }
-        info!("Starting Twitch device authentication (attempt {count}/{MAX_COUNT})");
+        info!("正在开始 Twitch 设备授权（第 {count}/{MAX_COUNT} 次）[client_id={}]", client_type.client_id);
         let get_auth = client.request_device_auth().await?;
-        println!("To authenticate, open the following URL in your browser:\n{}", get_auth.verification_uri);
+        println!("请在浏览器中打开以下链接完成授权：\n{}", get_auth.verification_uri);
+        if !get_auth.verification_uri.is_empty() {
+            println!("验证码：{}", get_auth.user_code);
+        }
         match client.auth(get_auth).await {
             Ok(_) => break,
             Err(twitch_gql_rs::error::AuthError::DeviceTokenExpired) => {
-                warn!("Device authentication token expired. Requesting a new one (attempt {count}/{MAX_COUNT})...");
+                warn!("设备授权码已过期，正在重新申请（第 {count}/{MAX_COUNT} 次）……");
                 continue
             },
             Err(twitch_gql_rs::error::AuthError::TwitchError(e)) => {
-                error!("Twitch returned an error during authentication: {e}");
-                return Ok(());
+                error!("Twitch 在授权过程中返回错误：{e}");
+                return Err(format!("{e}").into());
             }
         }
     }
-    let path = home_dir.join(format!("{}.json", client.login.clone().expect("Login is required")));
+    let path = home_dir.join(format!("{}.json", client.login.clone().expect("缺少登录名")));
     let path = Path::new(&path);
     if !path.exists() {
         client.save_file(&path).await?;
     }
-    let client = TwitchClient::load_from_file(&path, &random_proxy).await?;
-    let login = client.login.clone().expect("Login is required");
+    let client = TwitchClient::load_from_file(&path, random_proxy).await?;
+    let login = client.login.clone().expect("缺少登录名");
 
     let mut accounts = state.accounts.lock().await;
     let already_exists = if let Some(accs) = &*accounts {
@@ -63,13 +63,47 @@ async fn create_client (home_dir: &Path, proxies: &[String], state: &AppState) -
     };
 
     if already_exists {
-        println!("Account {} has already been added", login);
+        println!("账号 {} 已经添加过", login);
         return Ok(());
     }
 
     match & mut *accounts {
         Some(account) => account.push(Arc::new(client.clone())),
         None => *accounts = Some(vec![Arc::new(client.clone())])
+    }
+    Ok(())
+}
+
+async fn create_client (home_dir: &Path, proxies: &[String], state: &AppState) -> Result<(), Box<dyn Error>> {
+    let random_proxy = proxies.choose(&mut rng()).cloned();
+
+    // Twitch 已吊销部分 client_id（android_app / web 返回 400 invalid client），
+    // 按可用性依次尝试：mobile_web -> smartbox -> web -> android_app
+    let candidates = vec![
+        ClientType::mobile_web(),
+        ClientType::smartbox(),
+        ClientType::web(),
+        ClientType::android_app(),
+    ];
+
+    let mut last_err: Option<Box<dyn Error>> = None;
+    for ct in &candidates {
+        match create_client_inner(home_dir, &random_proxy, state, ct).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                // 400 invalid client 为永久失效，网络抖动也应尝试下一个
+                warn!("client_id {} 尝试失败（{}），尝试下一个…", ct.client_id, msg);
+                last_err = Some(e);
+                // 短暂等待避免对同一代理/服务端连续冲击
+                sleep(Duration::from_millis(800)).await;
+                continue;
+            }
+        }
+    }
+    if let Some(e) = last_err {
+        error!("所有 client 类型均失败，最后错误：{e}");
+        return Err(e);
     }
     Ok(())
 }
@@ -91,11 +125,11 @@ fn group_campaigns (campaign: Vec<DropCampaigns>, current_id_to_index: &mut Hash
 }
 
 #[derive(Debug, Parser)]
-#[command(author, version, about = "Twitch Drop Sentry Multi")]
+#[command(author, version, about = "Twitch 掉宝多账号挂机工具")]
 struct Args {
-    #[arg(short = 's', long = "sessions", default_value_t = 0)]
+    #[arg(short = 's', long = "sessions", default_value_t = 0, help = "批量创建的账号会话数量")]
     sessions: usize,
-    #[arg(long = "debug", default_value_t = false)]
+    #[arg(long = "debug", default_value_t = false, help = "开启调试日志")]
     debug: bool
 }
 
@@ -133,19 +167,40 @@ async fn main () -> Result<(), Box<dyn Error>> {
     let delete_dir = Path::new("delete_accounts");
     let mut loaded_clients = Vec::new();
     let mut entries = fs::read_dir(&home_dir).await?;
+    let mut session_files: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
         if path.is_file() && path.extension().map_or(false, |s| s == "json" ) && path.file_name().unwrap_or_default() != "cache.json" && path.file_name().unwrap_or_default() != "config.json"  && path.file_name().unwrap_or_default() != "cash.json" {
+            let mtime = entry.metadata().await.and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            session_files.push((mtime, path));
+        }
+    }
+    // 最近写入的账号优先：即时签产出的 1-B 票与桥接器 TLS 匹配，
+    // 否则按文件名顺序要扫过上万条旧票后才轮到有效账号。
+    session_files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_mtime, path) in session_files {
+        {
             let selected_proxy = proxy_pool.next();
             let client = TwitchClient::load_from_file(&path, &selected_proxy.cloned()).await?;
             if let Err(e) = client.get_campaign().await {
-                if !delete_dir.exists() {
-                    fs::create_dir_all(&delete_dir).await?;
+                // 只有明确的账号凭据失效才移入待删除；Kasada 票 TLS 指纹不匹配 /
+                // IntegrityCheckFailed / dropCampaigns:null / 502 / 网络抖动都不能当作废号，
+                // 否则签名侧一次波动就会把几万个正常账号移出 data/。
+                let msg = e.to_string();
+                let fatal = msg.contains("401") || msg.contains("Unauthorized")
+                    || msg.contains("invalid_token") || msg.contains("token_expired");
+                if fatal {
+                    if !delete_dir.exists() {
+                        fs::create_dir_all(&delete_dir).await?;
+                    }
+                    let new_path = delete_dir.join(path.file_name().unwrap_or_default());
+                    client.save_file(&new_path).await?;
+                    fs::remove_file(&path).await?;
+                    error!("从文件 {} 加载账号失败，已移入待删除：{e}", path.display());
+                } else {
+                    warn!("从文件 {} 校验暂不可用，跳过且不删号：{e}", path.display());
                 }
-                let new_path = delete_dir.join(path.file_name().unwrap_or_default());
-                client.save_file(&new_path).await?;
-                fs::remove_file(&path).await?;
-                error!("Failed to load client from file {}: {e}", path.display());
                 continue;
             }
             loaded_clients.push(Arc::new(client));
@@ -159,29 +214,29 @@ async fn main () -> Result<(), Box<dyn Error>> {
     }
 
     if args.sessions > 0 {
-        println!("Starting batch account creation: {} session(s) requested", args.sessions);
-        info!("Batch session creation started: {} session(s) requested", args.sessions);
+        println!("开始批量创建账号：共请求 {} 个会话", args.sessions);
+        info!("批量创建会话开始：共请求 {} 个会话", args.sessions);
 
         for i in 1..=args.sessions {
-            println!("[{}/{}] Creating new client session...", i, args.sessions);
-            info!("Creating client session {}/{}", i, args.sessions);
+            println!("[{}/{}] 正在创建新的账号会话……", i, args.sessions);
+            info!("正在创建账号会话 {}/{}", i, args.sessions);
 
             if let Err(e) = create_client(&home_dir, &proxies, &global_state).await {
-                println!("[{}/{}] Failed to create client session: {e}", i, args.sessions);
-                error!("Failed to create client session {}/{}: {e}", i, args.sessions);
+                println!("[{}/{}] 创建账号会话失败：{e}", i, args.sessions);
+                error!("创建账号会话 {}/{} 失败：{e}", i, args.sessions);
             } else {
-                println!("[{}/{}] Client session created successfully", i, args.sessions);
-                info!("Client session {}/{} created successfully", i, args.sessions);
+                println!("[{}/{}] 账号会话创建成功", i, args.sessions);
+                info!("账号会话 {}/{} 创建成功", i, args.sessions);
             }
         }
 
-        println!("Batch account creation finished: {} session(s) processed", args.sessions);
-        info!("Batch session creation finished: {} session(s) processed", args.sessions);
+        println!("批量创建账号完成：共处理 {} 个会话", args.sessions);
+        info!("批量创建会话完成：共处理 {} 个会话", args.sessions);
     }
 
     let games = config.loaded_games().await?;
 
-    let items = vec!["Add account", "Start farming"];
+    let items = vec!["添加账号", "开始挂机"]; 
     loop {
         let accounts_lock = global_state.accounts.lock().await;
         let has_accounts = accounts_lock.as_ref().map_or(false, |accs| !accs.is_empty());
@@ -192,7 +247,7 @@ async fn main () -> Result<(), Box<dyn Error>> {
         } else if !has_accounts {
             0
         } else {
-            dialoguer::Select::new().with_prompt("Select option").items(&items).default(0).interact()?
+            dialoguer::Select::new().with_prompt("请选择操作").items(&items).default(0).interact()?
         };
 
         match select {
@@ -202,9 +257,9 @@ async fn main () -> Result<(), Box<dyn Error>> {
             1 => {
                 let clients = global_state.accounts.lock().await;
                 let client = if let Some(accounts) = clients.clone() {
-                    accounts.first().cloned().ok_or("No accounts found")?
+                    accounts.first().cloned().ok_or("未找到账号")?
                 } else {
-                    return Err("Didn't find accounts")?;
+                    return Err("未找到账号")?;
                 };
                 drop(clients);
 
@@ -240,7 +295,7 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
     };
 
     if query_games.is_empty() && !games.is_empty() {
-        info!("No active campaigns found for the games in config. Retrying in 10 minutes...");
+        info!("配置的游戏暂无进行中的掉宝活动，10 分钟后重试……");
         sleep(Duration::from_secs(10*60)).await;
         return Ok(());
     }
@@ -253,7 +308,7 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
                 println!("{} | {}", id, i.game.displayName);
             }
         }
-        let input: usize = dialoguer::Input::new().with_prompt("Select game").interact_text()?;
+        let input: usize = dialoguer::Input::new().with_prompt("请选择游戏（输入编号）").interact_text()?;
         let selected = grouped.get(&input).cloned().unwrap_or_default();
         vec![selected].into()
     };
@@ -270,7 +325,7 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
     let clients = if let Some(accounts) = clients.clone() {
         accounts
     } else {
-        return Err("Didn't find accounts")?;
+        return Err("未找到账号")?;
     };
 
     let weebhook_is_active = if !webhook_url.is_empty() {
@@ -280,14 +335,14 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
         false
     };
     watch_sync(clients.clone(), channel_rx, notify.clone()).await;
-    info!("Watch synchronization task has been successfully initiated");
+    info!("观看同步任务已成功启动");
     drop_sync(clients.clone(), home_dir, channel_rx2, notify.clone(), webhook_tx, weebhook_is_active, global_state.clone()).await;
-    info!("Drop progress tracker is active");
+    info!("掉宝进度追踪已启动");
     sweep_claim_all(clients.clone(), drop_id_tx, global_state.clone()).await;
     filter_streams(client.clone(), drop_campaigns.clone(), global_state.clone()).await;
-    info!("Stream filtering has begun");
+    info!("已开始筛选直播间");
     update_stream(channel_tx, notify, global_state.clone()).await;
-    info!("Stream priority updated");
+    info!("直播优先级已更新");
 
     let pending_drops = Arc::new(Mutex::new(HashSet::new()));
     {
@@ -299,7 +354,7 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
                 let mut campaign_details = match client.get_campaign_details(&campaign.id).await {
                     Ok(details) => details,
                     Err(e) => {
-                        error!("Failed to fetch campaign details for {} ({}): {e}", campaign.id, campaign.game.displayName);
+                        error!("获取活动 {}（{}）的详情失败：{e}", campaign.id, campaign.game.displayName);
                         continue;
                     }
                 };
@@ -328,11 +383,11 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
             loop {
                 let jitter = rng.random_range(15..=30);
                 sleep(Duration::from_secs(jitter * 60)).await;
-                info!("Refreshing campaign data...");
+                info!("正在刷新活动数据……");
                 let campaign_res = match client.get_campaign().await {
                     Ok(c) => c,
                     Err(e) => {
-                        error!("Failed to refresh campaign data: {e}");
+                        error!("刷新活动数据失败：{e}");
                         continue;
                     }
                 };
@@ -355,7 +410,7 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
                 }).collect();
 
                 if new_query_games.is_empty() {
-                    info!("No active campaigns found for the configured games. Will check again in 15-30 minutes...");
+                    info!("配置的游戏暂无进行中的活动，15-30 分钟后再次检查……");
                     continue;
                 }
 
@@ -413,16 +468,16 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
     while let Some(drop_id) = drop_id_rx.recv().await {
         let mut pd_lock = pending_drops.lock().await;
         if pd_lock.remove(&drop_id) {
-            info!("Drop {} processed (remaining: {})", drop_id, pd_lock.len());
+            info!("掉宝 {} 已处理（剩余：{}）", drop_id, pd_lock.len());
             empty_notified = false;
         }
 
         if pd_lock.is_empty() {
             if games.is_empty() {
-                info!("✅ All drops for the selected game are claimed!");
+                info!("✅ 所选游戏的掉宝已全部领取！");
                 break;
             } else if !empty_notified {
-                info!("✅ All currently known drops are claimed! Waiting for new campaigns...");
+                info!("✅ 当前已知掉宝已全部领取！等待新活动中……");
                 empty_notified = true;
             }
         }
@@ -455,7 +510,7 @@ async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Re
                 };
 
                 if old_stream_name.is_empty() || old_stream_name != watching.channel_login {
-                    info!("Now actively watching channel {}", watching.channel_login);
+                    info!("正在观看频道 {}", watching.channel_login);
                     old_stream_name = watching.channel_login.clone();
                     now_watching_stream = None;
                 }
@@ -466,7 +521,7 @@ async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Re
                         let stream_info = match client.get_stream_info(&watching.channel_login).await {
                             Ok(info) => info,
                             Err(e) => {
-                                error!("Failed to fetch stream info for {}: {e}", watching.channel_login);
+                                error!("获取频道 {} 的直播信息失败：{e}", watching.channel_login);
                                 continue;
                             }
                         };
@@ -476,7 +531,7 @@ async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Re
                             now_watching_stream = Some(data.clone());
                             data
                         } else {
-                            debug!("Stream is not live: {}", watching.channel_login);
+                            debug!("直播间未开播：{}", watching.channel_login);
                             notify.notify_one();
                             tokio::select! {
                                 _ = watch_rx.changed() => {},
@@ -495,7 +550,7 @@ async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Re
                         };
                     },
                     Err(e) => {
-                        error!("Failed to send watch heartbeat for {}: {e}", watching.channel_login);
+                        error!("发送频道 {} 的观看心跳失败：{e}", watching.channel_login);
                         tokio::select! {
                             _ = watch_rx.changed() => {},
                             _ = sleep(Duration::from_secs(STREAM_SLEEP)) => {},
@@ -513,13 +568,13 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
 
     if old_cache_path.exists() {
         if let Err(e) = fs::rename(&old_cache_path, &cache_path).await {
-            error!("Failed to rename cache file: {e}");
+            error!("重命名缓存文件失败：{e}");
         }
     }
 
     if !cache_path.exists() {
         if let Err(e) = fs::write(&cache_path, "{}").await {
-            error!("Failed to create cache file at {}: {e}", cache_path.display());
+            error!("创建缓存文件 {} 失败：{e}", cache_path.display());
         }
     } else {
         match fs::read_to_string(&cache_path).await {
@@ -529,11 +584,11 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
                     *cache = cache_vec;
                 }
                 Err(e) => {
-                    error!("Cache file at {} is corrupted, starting with an empty cache: {e}", cache_path.display());
+                    error!("缓存文件 {} 已损坏，将使用空缓存启动：{e}", cache_path.display());
                 }
             },
             Err(e) => {
-                error!("Failed to read cache file at {}, starting with an empty cache: {e}", cache_path.display());
+                error!("读取缓存文件 {} 失败，将使用空缓存启动：{e}", cache_path.display());
             }
         }
     }
@@ -549,10 +604,10 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
         let mut rx_watch_clone = rx_watch.clone();
 
         tokio::spawn(async move {
-            //bar
+            //进度条
             let bar = bars.add(ProgressBar::new(1));
-            bar.set_style(ProgressStyle::with_template("[{bar:40.cyan/blue}] {percent:.1}% ({pos}/{len} min) {msg}").expect("Failed to create progress bar style"));
-            bar.set_message("Initialization...");
+            bar.set_style(ProgressStyle::with_template("[{bar:40.cyan/blue}] {percent:.1}% ({pos}/{len} 分钟) {msg}").expect("创建进度条样式失败"));
+            bar.set_message("初始化中……");
             bar.enable_steady_tick(Duration::from_millis(500));
 
             let mut last_message = String::new();
@@ -578,7 +633,7 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
                 let drop_progress = match client.get_current_drop_progress_on_channel(&watching.channel_login).await {
                     Ok(progress) => progress,
                     Err(e) => {
-                        error!("Failed to get drop progress for channel {}: {e}", watching.channel_login);
+                        error!("获取频道 {} 的掉宝进度失败：{e}", watching.channel_login);
                         tokio::select! {
                             _ = rx_watch_clone.changed() => {},
                             _ = sleep(Duration::from_secs(30)) => {},
@@ -596,11 +651,11 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
                 let leave_channel = !has_active_drop;
 
                 let message = if leave_channel {
-                    "No active drop • waiting..."
+                    "暂无可刷掉宝 • 等待中……"
                 } else if required_minutes > 0 && current_minutes >= required_minutes {
-                    "✅ Ready to claim!"
+                    "✅ 可领取了！"
                 } else {
-                    "Watching"
+                    "观看中"
                 };
 
                 if webhook_is_active && last_message != message {
@@ -608,15 +663,15 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
                         ((current_minutes as f64 / required_minutes as f64) * 100.0) as u8
                     } else { 0 };
 
-                    let progress_text = format!("{}m / {}m", current_minutes, required_minutes);
+                    let progress_text = format!("{}分钟 / {}分钟", current_minutes, required_minutes);
 
                     let (game_name, game_avatar_url) = if drop_progress.dropID.is_empty() {
-                        ("None".to_string(), "None".to_string())
+                        ("暂无".to_string(), "None".to_string())
                     } else {
                         let inv = match client.get_inventory().await {
                             Ok(i) => i,
                             Err(e) => {
-                                error!("Failed to fetch inventory for {}: {e}", client.login.clone().unwrap_or_default());
+                                error!("获取 {} 的库存失败：{e}", client.login.clone().unwrap_or_default());
                                 continue;
                             }
                         };
@@ -629,12 +684,12 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
                         }) {
                             (found.game.name.clone(), found.imageURL.clone())   
                         } else {
-                            (drop_progress.game.map(|game| game.displayName).unwrap_or_else(|| "Unknown".to_string()), "None".to_string())
+                            (drop_progress.game.map(|game| game.displayName).unwrap_or_else(|| "未知".to_string()), "None".to_string())
                         }
                     };
 
                     let payload = WebhookSendFormat {
-                        twitch_name: client.login.clone().unwrap_or("undefined".to_string()),
+                        twitch_name: client.login.clone().unwrap_or("未知账号".to_string()),
                         game_name,
                         game_avatar_url,
                         streamer_name: watching.channel_login.clone(),
@@ -664,7 +719,7 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
                 bar.set_position(current_minutes);
             
                 if leave_channel {
-                    debug!("No active drop on {}, releasing channel from pool", watching.channel_login);
+                    debug!("{} 上暂无可刷掉宝，从候选池中释放", watching.channel_login);
                     notify.notify_one();
                     let mut channel_pool_lock = state_clone.channel_pool.lock().await;
                     channel_pool_lock.retain(|c| c.channel_id != watching.channel_id);
@@ -690,7 +745,7 @@ async fn sweep_claim_all(clients: Vec<Arc<TwitchClient>>, drop_id_tx: UnboundedS
                 let inv = match client.get_inventory().await {
                     Ok(inv) => inv,
                     Err(e) => {
-                        error!("Sweep: Failed to fetch inventory for {}: {e}", client.login.clone().unwrap_or_default());
+                        error!("轮询领取：获取 {} 的库存失败：{e}", client.login.clone().unwrap_or_default());
                         continue;
                     }
                 };
@@ -721,13 +776,13 @@ async fn persist_drop_cache(state: &AppState) {
             match serde_json::to_string(&*cache) {
                 Ok(s) => s,
                 Err(e) => {
-                    error!("Failed to serialize drop cache: {e}");
+                    error!("序列化掉宝缓存失败：{e}");
                     return;
                 }
             }
         };
         if let Err(e) = fs::write(path, json_str).await {
-            error!("Failed to write cache to file {}: {e}", path.display());
+            error!("写入缓存文件 {} 失败：{e}", path.display());
         }
     }
 }
@@ -737,7 +792,7 @@ async fn claim_now_or_queue(client: Arc<TwitchClient>, drop_id: String, instance
 
     match client.claim_drop(&instance_id).await {
         Ok(_) | Err(ClaimDropError::DropAlreadyClaimed) => {
-            info!("✅ Claimed drop {drop_id} ({})", client.login.clone().unwrap_or_default());
+            info!("✅ 已领取掉宝 {drop_id}（{}）", client.login.clone().unwrap_or_default());
 
             let mut cache = state.drop_cache.lock().await;
             cache.entry(user_id).or_default().insert(drop_id.clone());
@@ -748,7 +803,7 @@ async fn claim_now_or_queue(client: Arc<TwitchClient>, drop_id: String, instance
             let _ = drop_id_tx.send(drop_id);
         },
         Err(e) => {
-            error!("Claim attempt failed for drop {drop_id} ({}): {e}", client.login.clone().unwrap_or_default());
+            error!("领取掉宝 {drop_id}（{}）失败：{e}", client.login.clone().unwrap_or_default());
         }
     }
 }
