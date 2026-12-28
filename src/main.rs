@@ -184,7 +184,7 @@ async fn main () -> Result<(), Box<dyn Error>> {
     let integ_path = std::env::var("KSD_INTEGRITY_FILE").unwrap_or_else(|_| "data/integrity.json".to_string());
     let integ_table: Option<serde_json::Value> = std::fs::read_to_string(&integ_path).ok().and_then(|s| serde_json::from_str(&s).ok());
     let now_ms = chrono::Utc::now().timestamp_millis();
-    const MAX_TICKET_AGE_MS: i64 = 90 * 60 * 1000;
+    const MAX_TICKET_AGE_MS: i64 = 55 * 60 * 1000;
     let mut candidates: Vec<(std::path::PathBuf, Option<String>)> = Vec::new();
     let mut skipped_old = 0usize;
     for (_mtime, path) in session_files {
@@ -213,11 +213,16 @@ async fn main () -> Result<(), Box<dyn Error>> {
                 Ok(c) => c,
                 Err(e) => return (path, Err(format!("加载失败：{e}"))),
             };
-            if let Err(e) = client.get_campaign().await {
+            let check = tokio::time::timeout(Duration::from_secs(12), client.get_campaign()).await;
+            let err_msg = match check {
+                Ok(Ok(_)) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some("校验超时(12s)".to_string()),
+            };
+            if let Some(msg) = err_msg {
                 // 只有明确的账号凭据失效才移入待删除；Kasada 票 TLS 指纹不匹配 /
                 // IntegrityCheckFailed / dropCampaigns:null / 502 / 网络抖动都不能当作废号，
                 // 否则签名侧一次波动就会把几万个正常账号移出 data/。
-                let msg = e.to_string();
                 let fatal = msg.contains("401") || msg.contains("Unauthorized")
                     || msg.contains("invalid_token") || msg.contains("token_expired");
                 if fatal {
@@ -227,13 +232,13 @@ async fn main () -> Result<(), Box<dyn Error>> {
                     let new_path = delete_dir.join(path.file_name().unwrap_or_default());
                     let _ = client.save_file(&new_path).await;
                     let _ = fs::remove_file(&path).await;
-                    return (path, Err(format!("FATAL：已移入待删除：{e}")));
+                    return (path, Err(format!("FATAL：已移入待删除：{msg}")));
                 }
-                return (path, Err(format!("校验暂不可用：{e}")));
+                return (path, Err(format!("校验暂不可用：{msg}")));
             }
             (path, Ok(Arc::new(client)))
         }
-    })).buffered(12).collect().await;
+    })).buffered(24).collect().await;
     let mut loaded_clients = Vec::new();
     for (path, res) in load_results {
         match res {
