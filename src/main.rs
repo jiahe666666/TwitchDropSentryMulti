@@ -759,12 +759,19 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
                 let drop_progress = match client.get_current_drop_progress_on_channel(&watching.channel_login).await {
                     Ok(progress) => progress,
                     Err(e) => {
-                        error!("获取频道 {} 的掉宝进度失败：{e}", watching.channel_login);
-                        tokio::select! {
-                            _ = rx_watch_clone.changed() => {},
-                            _ = sleep(Duration::from_secs(60)) => {},
-                        };
-                        continue;
+                        // 502 / 超时多为代理或上游偶发抖动，稍等重试一次再报错
+                        sleep(Duration::from_millis(1500)).await;
+                        match client.get_current_drop_progress_on_channel(&watching.channel_login).await {
+                            Ok(progress) => progress,
+                            Err(e2) => {
+                                error!("获取频道 {} 的掉宝进度失败：{e2}（首次：{e}）", watching.channel_login);
+                                tokio::select! {
+                                    _ = rx_watch_clone.changed() => {},
+                                    _ = sleep(Duration::from_secs(60)) => {},
+                                };
+                                continue;
+                            }
+                        }
                     }
                 };
                 debug!("{:?}", drop_progress);

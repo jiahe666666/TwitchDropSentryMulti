@@ -681,6 +681,10 @@ body::after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;bac
 .camp-art .ph{position:absolute;inset:0;display:none;align-items:center;justify-content:center;font-weight:800;font-size:22px;color:rgba(255,255,255,.55)}
 .camp-body{flex:1;min-width:0;display:flex;flex-direction:column}
 .camp-game{font-size:11.5px;font-weight:600;color:#a5b4fc;letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.camp-game .gtag,.m-game .gtag{cursor:pointer;border-radius:6px;padding:1px 5px;margin-left:-5px;transition:.15s;display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom}
+.camp-game .gtag:hover,.m-game .gtag:hover{background:rgba(139,125,255,.24);color:#fff}
+.camp-game .gtag.top,.m-game .gtag.top{color:#ffd479}
+.camp-game .gtag.top::after,.m-game .gtag.top::after{content:' ★';font-size:10px}
 .camp-title{font-size:14px;font-weight:650;margin:3px 0 0;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:38px}
 .camp-req{font-size:11px;color:#d8b4fe;margin:2px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .camp-foot{margin-top:auto;display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:6px}
@@ -1048,6 +1052,36 @@ function addGame(){
   renderGames();
 }
 
+/* 点活动卡片上的游戏标签 -> 设为第一优先级（写入 games.txt 并重启挂机生效） */
+let topBusy = false;
+function topGameClass(game){
+  const first = ((S.games || [])[0] || '').trim().toLowerCase();
+  return first && first === (game || '').trim().toLowerCase() ? ' top' : '';
+}
+function gameTagHtml(game){
+  const g = (game || '').trim();
+  if (!g) return '';
+  const top = topGameClass(g);
+  return '<span class="gtag' + top + '" data-top-game="' + esc(g) + '" title="' + (top ? '已是第一优先级' : '点击设为第一优先级') + '">' + esc(g) + '</span>';
+}
+async function setTopGame(game){
+  if (!game || topBusy) return;
+  topBusy = true;
+  try {
+    const d = await api('/api/game_top', {game});
+    toast(d.msg, !d.ok);
+    if (d.games) S.games = d.games;
+    const ae = document.activeElement;
+    if (!(ae && ae.closest && ae.closest('#panel-games'))) renderGames();
+    await loadState();
+    renderCampaigns();
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    topBusy = false;
+  }
+}
+
 async function saveGames(restart){
   try {
     const games = collectGames();
@@ -1147,7 +1181,7 @@ function campaignCard(c, idx){
       '<div class="ph" style="display:' + (arts ? 'none' : 'flex') + '">' + esc(initial) + '</div>' +
     '</div>' +
     '<div class="camp-body">' +
-      '<div class="camp-game">' + esc(c.game || (isReward ? '奖励合集' : '未知游戏')) + (isReward ? '<span class="ktag">奖励</span>' : '') + '</div>' +
+      '<div class="camp-game">' + (c.game ? gameTagHtml(c.game) : esc(isReward ? '奖励合集' : '未知游戏')) + (isReward ? '<span class="ktag">奖励</span>' : '') + '</div>' +
       '<h3 class="camp-title">' + esc(c.name || '(未命名活动)') + '</h3>' +
       (req ? '<div class="camp-req">' + esc(req) + '</div>' : '') +
       '<div class="camp-foot"><span class="badge b-' + st.key + '">' + st.label + '</span><span class="camp-time">' + esc(timeTxt) + '</span></div>' +
@@ -1229,6 +1263,8 @@ async function loadCampaigns(force){
 }
 
 $('campWrap').addEventListener('click', e => {
+  const tag = e.target.closest('[data-top-game]');
+  if (tag) { e.stopPropagation(); setTopGame(tag.dataset.topGame); return; }
   const card = e.target.closest('.camp');
   if (card) openCampaign(card.dataset.id);
 });
@@ -1280,7 +1316,7 @@ function openModalShell(c, loading){
       '<div class="m-hero-in">' +
         (art ? '<img class="m-art" src="' + esc(art) + '" alt="" onerror="this.style.visibility=\'hidden\'">' : '') +
         '<div style="min-width:0">' +
-          '<div class="m-game">' + esc(c.game || '') + '</div>' +
+          '<div class="m-game">' + (gameTagHtml(c.game) || esc(c.game || '')) + '</div>' +
           '<div class="m-title">' + esc(c.name || '') + '</div>' +
           '<div class="m-meta"><span class="badge b-' + st.key + '">' + st.label + '</span>' +
             '<span>' + esc(fmtDate(c.startAt)) + ' → ' + esc(fmtDate(c.endAt)) + '</span>' +
@@ -1311,7 +1347,7 @@ function renderModalDetail(c, d){
       '<div class="m-hero-in">' +
         (art ? '<img class="m-art" src="' + esc(art) + '" alt="" onerror="this.style.visibility=\'hidden\'">' : '') +
         '<div style="min-width:0">' +
-          '<div class="m-game">' + esc(d.game || c.game || '') + '</div>' +
+          '<div class="m-game">' + (gameTagHtml(d.game || c.game) || esc(d.game || c.game || '')) + '</div>' +
           '<div class="m-title">' + esc(d.name || c.name || '') + '</div>' +
           '<div class="m-meta"><span class="badge b-' + st.key + '">' + st.label + '</span>' +
             '<span>' + esc(fmtDate(d.startAt || c.startAt)) + ' → ' + esc(fmtDate(d.endAt || c.endAt)) + '</span>' +
@@ -1360,7 +1396,7 @@ function renderRewardDetail(c){
       '<div class="m-hero-in">' +
         (art ? '<img class="m-art" src="' + esc(art) + '" alt="" onerror="this.style.visibility=\'hidden\'">' : '') +
         '<div style="min-width:0">' +
-          '<div class="m-game">' + esc(c.game || '奖励活动') + ' <span class="ktag" style="margin-left:4px">奖励活动</span></div>' +
+          '<div class="m-game">' + (gameTagHtml(c.game) || esc('奖励活动')) + ' <span class="ktag" style="margin-left:4px">奖励活动</span></div>' +
           '<div class="m-title">' + esc(c.name || '') + '</div>' +
           '<div class="m-meta"><span class="badge b-' + st.key + '">' + st.label + '</span>' +
             '<span>' + esc(fmtDate(c.startAt)) + ' → ' + esc(fmtDate(c.endAt)) + '</span>' +
@@ -1407,6 +1443,10 @@ function closeModal(){
 }
 $('modalClose').onclick = closeModal;
 $('modal').addEventListener('click', e => { if (e.target === $('modal')) closeModal(); });
+$('modalContent').addEventListener('click', e => {
+  const tag = e.target.closest('[data-top-game]');
+  if (tag) { e.stopPropagation(); setTopGame(tag.dataset.topGame); }
+});
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && modalId) closeModal(); });
 
 /* ---------------- log ---------------- */
@@ -1547,6 +1587,23 @@ class Handler(BaseHTTPRequestHandler):
                     r = restart_miner()
                     msg += "；" + r["msg"]
                 return self._send(200, {"ok": True, "msg": msg})
+            if u.path == "/api/game_top":
+                game = str(body.get("game") or "").strip()
+                if not game:
+                    return self._send(400, {"ok": False, "msg": "缺少游戏名"})
+                games = read_lines(GAMES)
+                games = [g for g in games if g.strip().lower() != game.lower()]
+                games.insert(0, game)
+                write_lines(GAMES, games)
+                msg = "已将「%s」设为第一优先级" % game
+                restarted = False
+                if miner_pid():
+                    r = restart_miner()
+                    restarted = bool(r.get("ok"))
+                    msg += "；" + r.get("msg", "")
+                else:
+                    msg += "（保存成功，启动挂机后生效）"
+                return self._send(200, {"ok": True, "msg": msg, "games": games, "restarted": restarted})
             if u.path == "/api/proxies":
                 prox = body.get("proxies")
                 prox = prox.splitlines() if isinstance(prox, str) else (prox or [])
@@ -1586,7 +1643,11 @@ class Handler(BaseHTTPRequestHandler):
 def restart_miner(debug=None):
     r = stop_miner()
     if r["ok"] or not miner_pid():
-        time.sleep(0.5)
+        # 等旧进程真正退出（taskkill 返回后到进程表刷新可能差几百毫秒）
+        for _ in range(30):
+            if not miner_pid():
+                break
+            time.sleep(0.3)
         return start_miner(debug)
     return r
 

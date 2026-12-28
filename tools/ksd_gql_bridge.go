@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"io"
@@ -90,28 +91,68 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "host_not_allowed: "+host, 400)
 		return
 	}
-	req, err := fhttp.NewRequest(r.Method, "https://"+host+r.URL.RequestURI(), r.Body)
-	if err != nil {
-		nErr.Add(1)
-		http.Error(w, "req_build: "+err.Error(), 400)
-		return
+	var reqBody []byte
+	if r.Body != nil {
+		var berr error
+		reqBody, berr = io.ReadAll(r.Body)
+		if berr != nil {
+			nErr.Add(1)
+			http.Error(w, "read body: "+berr.Error(), 400)
+			return
+		}
 	}
-	for k, vals := range r.Header {
-		if hopByHop(k) {
+	var (
+		resp *fhttp.Response
+		body []byte
+		err  error
+	)
+	// 上游/代理偶发抖动时重试一次（GQL 查询与领取均幂等），避免把单次 502 抛给挂机
+	for attempt := 0; attempt < 2; attempt++ {
+		var req *fhttp.Request
+		req, err = fhttp.NewRequest(r.Method, "https://"+host+r.URL.RequestURI(), bytes.NewReader(reqBody))
+		if err != nil {
+			nErr.Add(1)
+			http.Error(w, "req_build: "+err.Error(), 400)
+			return
+		}
+		for k, vals := range r.Header {
+			if hopByHop(k) {
+				continue
+			}
+			for _, v := range vals {
+				req.Header.Add(k, v)
+			}
+		}
+		resp, err = ci.Do(req)
+		if err != nil {
+			if attempt == 0 {
+				time.Sleep(200 * time.Millisecond)
+				continue
+			}
+			break
+		}
+		body, err = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			if attempt == 0 {
+				time.Sleep(200 * time.Millisecond)
+				continue
+			}
+			break
+		}
+		if resp.StatusCode >= 500 && attempt == 0 {
+			time.Sleep(250 * time.Millisecond)
 			continue
 		}
-		for _, v := range vals {
-			req.Header.Add(k, v)
-		}
+		err = nil
+		break
 	}
-	resp, err := ci.Do(req)
 	if err != nil {
 		nErr.Add(1)
 		fmt.Fprintf(os.Stderr, "[bridge] %s EXC %v\n", time.Now().Format("15:04:05"), err)
 		http.Error(w, "upstream: "+err.Error(), 502)
 		return
 	}
-	defer resp.Body.Close()
 	for k, vals := range resp.Header {
 		if hopByHop(k) {
 			continue
@@ -119,13 +160,6 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 		for _, v := range vals {
 			w.Header().Add(k, v)
 		}
-	}
-	body, rerr := io.ReadAll(resp.Body)
-	if rerr != nil {
-		nErr.Add(1)
-		fmt.Fprintf(os.Stderr, "[bridge] read body err: %v\n", rerr)
-		http.Error(w, "upstream read: "+rerr.Error(), 502)
-		return
 	}
 	if debugLog {
 		auth := r.Header.Get("Authorization")

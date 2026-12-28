@@ -1,11 +1,12 @@
 use std::{collections::{BinaryHeap, HashMap, HashSet, VecDeque}, sync::Arc, time::Duration};
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, watch::Receiver};
-
 use futures_util::{SinkExt, StreamExt, stream};
 use serde_json::{Value, json};
 use tokio::time::sleep;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{client_async_tls_with_config, connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tracing::{debug, error, warn};
 use twitch_gql_rs::{TwitchClient, structs::{Channels, DropCampaigns, GameDirectory}};
 
@@ -212,14 +213,90 @@ pub async fn filter_streams (client: Arc<TwitchClient>, campaigns_arc: Arc<Mutex
 }
 
 // WebSocket 逻辑
+// 本机 DNS 会把 pubsub-edge.twitch.tv 解析到 127.0.0.1（直连必然 10061），
+// 所以与 GQL 一样走本地代理：TCP 连代理 -> HTTP CONNECT 隧道 -> TLS 握手。
+fn read_ws_proxy() -> Option<String> {
+    if let Ok(p) = std::env::var("TWITCH_WS_PROXY") {
+        let p = p.trim().to_string();
+        if !p.is_empty() {
+            return Some(p);
+        }
+    }
+    if let Ok(s) = std::fs::read_to_string("lists/proxies.txt") {
+        if let Some(line) = s.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')) {
+            return Some(line.to_string());
+        }
+    }
+    None
+}
+
+async fn connect_ws_via_proxy(proxy: &str) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+    let u = url::Url::parse(proxy).map_err(|e| format!("proxy url: {e}"))?;
+    let host = u.host_str().ok_or_else(|| "proxy host missing".to_string())?;
+    let port = u.port().unwrap_or(8080);
+    let mut stream = TcpStream::connect((host, port)).await.map_err(|e| format!("proxy connect {host}:{port}: {e}"))?;
+    let req = "CONNECT pubsub-edge.twitch.tv:443 HTTP/1.1\r\nHost: pubsub-edge.twitch.tv:443\r\nProxy-Connection: keep-alive\r\n\r\n";
+    stream.write_all(req.as_bytes()).await.map_err(|e| format!("proxy write: {e}"))?;
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 512];
+    loop {
+        let n = stream.read(&mut tmp).await.map_err(|e| format!("proxy read: {e}"))?;
+        if n == 0 {
+            return Err("proxy closed during CONNECT".to_string());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if buf.len() > 8192 {
+            return Err("proxy CONNECT header too large".to_string());
+        }
+    }
+    let head = String::from_utf8_lossy(&buf);
+    let status = head.lines().next().unwrap_or("");
+    if !status.contains(" 200") {
+        return Err(format!("proxy CONNECT rejected: {status}"));
+    }
+    let (ws, _resp) = client_async_tls_with_config(WS_URL, stream, None, None)
+        .await
+        .map_err(|e| format!("ws tls handshake: {e}"))?;
+    Ok(ws)
+}
+
+async fn connect_ws() -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+    match read_ws_proxy() {
+        Some(proxy) => match connect_ws_via_proxy(&proxy).await {
+            Ok(ws) => Ok(ws),
+            Err(proxy_err) => match connect_async(WS_URL).await {
+                Ok((ws, _)) => Ok(ws),
+                Err(e) => Err(format!("proxy({proxy}): {proxy_err}; direct: {e}")),
+            },
+        },
+        None => match connect_async(WS_URL).await {
+            Ok((ws, _)) => Ok(ws),
+            Err(e) => Err(format!("direct: {e}")),
+        },
+    }
+}
+
 async fn spawn_ws (auth_token: String, state: Arc<AppState>) {
     tokio::spawn(async move {
+        let mut fail_streak = 0u32;
         loop {
-            let (ws_stream, _) = match connect_async(WS_URL).await {
-                Ok(stream) => stream,
+            let ws_stream = match connect_ws().await {
+                Ok(stream) => {
+                    fail_streak = 0;
+                    debug!("WebSocket 已连接（pubsub-edge）");
+                    stream
+                },
                 Err(e) => {
-                    error!("WebSocket 连接失败：{e}，30 秒后重试……");
-                    sleep(Duration::from_secs(30)).await;
+                    fail_streak += 1;
+                    if fail_streak == 1 || fail_streak % 10 == 0 {
+                        warn!("WebSocket 连接失败（第 {fail_streak} 次）：{e}，60 秒后重试……");
+                    } else {
+                        debug!("WebSocket 连接失败：{e}");
+                    }
+                    sleep(Duration::from_secs(60)).await;
                     continue;
                 }
             };
@@ -231,102 +308,134 @@ async fn spawn_ws (auth_token: String, state: Arc<AppState>) {
                 let delete_channels: Vec<Channel> = send_channels.iter().filter(|id| !channel_pool.contains(&id)).cloned().collect();
                 drop(channel_pool);
 
+                let mut send_failed = false;
+                // Twitch pubsub 单条 LISTEN 过大时会以 1009(Size) 关闭连接，按 20 个 topic 分批
+                const TOPIC_BATCH: usize = 20;
                 if !new_channels.is_empty() {
-                    let topics: Vec<String> = new_channels.iter().map(|channel| format!("video-playback-by-id.{}", channel.channel_id)).collect();
-                    let payload = json!({
-                        "type": "LISTEN",
-                        "data": {
-                            "topics": topics,
-                            "auth_token": auth_token
+                    for chunk in new_channels.chunks(TOPIC_BATCH) {
+                        let topics: Vec<String> = chunk.iter().map(|channel| format!("video-playback-by-id.{}", channel.channel_id)).collect();
+                        let payload = json!({
+                            "type": "LISTEN",
+                            "data": {
+                                "topics": topics,
+                                "auth_token": auth_token
+                            }
+                        });
+                        let payload = serde_json::to_string(&payload).expect("JSON 构造必然可序列化");
+                        let payload = tokio_tungstenite::tungstenite::Message::Text(payload.into());
+                        if let Err(e) = write.send(payload).await {
+                            debug!("向 WebSocket 发送订阅失败：{e}");
+                            send_failed = true;
+                            break;
                         }
-                    });
-                    let payload = serde_json::to_string(&payload).expect("JSON 构造必然可序列化");
-                    let payload = tokio_tungstenite::tungstenite::Message::Text(payload.into());
-                    write.send(payload).await.unwrap_or_else(|e| warn!("向 WebSocket 发送订阅失败：{e}"));
-                    send_channels.extend(new_channels);
+                        send_channels.extend(chunk.iter().cloned());
+                        sleep(Duration::from_millis(120)).await;
+                    }
                 }
 
-                if !delete_channels.is_empty() {
-                    let delete_topics: Vec<String> = delete_channels.iter().map(|channel| format!("video-playback-by-id.{}", channel.channel_id)).collect();
-                    let payload = json!({
-                        "type": "UNLISTEN",
-                        "data": {
-                            "topics": delete_topics,
-                            "auth_token": auth_token
+                if !send_failed && !delete_channels.is_empty() {
+                    for chunk in delete_channels.chunks(TOPIC_BATCH) {
+                        let delete_topics: Vec<String> = chunk.iter().map(|channel| format!("video-playback-by-id.{}", channel.channel_id)).collect();
+                        let payload = json!({
+                            "type": "UNLISTEN",
+                            "data": {
+                                "topics": delete_topics,
+                                "auth_token": auth_token
+                            }
+                        });
+                        let payload = serde_json::to_string(&payload).expect("JSON 构造必然可序列化");
+                        let payload = tokio_tungstenite::tungstenite::Message::Text(payload.into());
+                        if let Err(e) = write.send(payload).await {
+                            debug!("向 WebSocket 发送取消订阅失败：{e}");
+                            send_failed = true;
+                            break;
                         }
-                    });
-                    let payload = serde_json::to_string(&payload).expect("JSON 构造必然可序列化");
-                    let payload = tokio_tungstenite::tungstenite::Message::Text(payload.into());
-                    write.send(payload).await.unwrap_or_else(|e| warn!("向 WebSocket 发送取消订阅失败：{e}"));
-                    for delete in delete_channels {
-                        send_channels.remove(&delete);
+                        for delete in chunk {
+                            send_channels.remove(delete);
+                        }
+                        sleep(Duration::from_millis(120)).await;
                     }
                 };
+                if send_failed {
+                    sleep(Duration::from_secs(10)).await;
+                    break;
+                }
 
-                if let Some(msg) = read.next().await {
-                    match msg {
-                        Ok(Message::Text(text)) => {
-                            debug!("收到 WebSocket 消息：{text}");
-                            let json: Value = match serde_json::from_str(&text) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    error!("解析 JSON 文本失败：{e}");
-                                    continue;
-                                }
-                            };
-                            let msg_type = json.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                            match msg_type {
-                                "PING" => {
-                                    debug!("收到 WebSocket PING，回复 PONG");
-                                    let pong = Message::Text("{\"type\":\"PONG\"}".into());
-                                    let _ = write.send(pong).await;
-                                    continue;
-                                },
-                                "PONG" => {continue;}
-                                "RECONNECT" => {
-                                    warn!("收到 WebSocket RECONNECT，正在重连……");
-                                    break;
-                                },
-                                "RESPONSE" => {
-                                    if let Some(err) = json.get("error").and_then(|e| e.as_str()) {
-                                        if !err.is_empty() {
-                                            error!("WebSocket RESPONSE 错误：{err}");
-                                        }
+                match read.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        debug!("收到 WebSocket 消息：{text}");
+                        let json: Value = match serde_json::from_str(&text) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                error!("解析 JSON 文本失败：{e}");
+                                continue;
+                            }
+                        };
+                        let msg_type = json.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                        match msg_type {
+                            "PING" => {
+                                debug!("收到 WebSocket PING，回复 PONG");
+                                let pong = Message::Text("{\"type\":\"PONG\"}".into());
+                                let _ = write.send(pong).await;
+                                continue;
+                            },
+                            "PONG" => {continue;}
+                            "RECONNECT" => {
+                                debug!("收到 WebSocket RECONNECT，正在重连……");
+                                sleep(Duration::from_secs(5)).await;
+                                break;
+                            },
+                            "RESPONSE" => {
+                                if let Some(err) = json.get("error").and_then(|e| e.as_str()) {
+                                    if !err.is_empty() {
+                                        warn!("WebSocket RESPONSE 错误：{err}");
                                     }
-                                    continue;
-                                },
-                                "MESSAGE" => {
-                                    if let Some(data) = json.get("data") {
-                                        let topic = data.get("topic").and_then(|t| t.as_str()).unwrap_or_default();
-                                        let message_str = data.get("message").and_then(|m| m.as_str()).unwrap_or_default();
-                                        if let Ok(message_json) = serde_json::from_str::<Value>(message_str) {
-                                            if let Some(viewers) = message_json.get("viewers").and_then(|v| v.as_u64()) {
-                                                debug!("直播 {} 当前观众数 {}", topic, viewers);
-                                                if viewers == 0 {
-                                                    if let Some(id_str) = topic.split('.').last() {
-                                                        let mut channel_pool = state.channel_pool.lock().await;
-                                                        channel_pool.retain(|channel| channel.channel_id != id_str);
-                                                        send_channels.retain(|channel| channel.channel_id != id_str);
-                                                    }
+                                }
+                                continue;
+                            },
+                            "MESSAGE" => {
+                                if let Some(data) = json.get("data") {
+                                    let topic = data.get("topic").and_then(|t| t.as_str()).unwrap_or_default();
+                                    let message_str = data.get("message").and_then(|m| m.as_str()).unwrap_or_default();
+                                    if let Ok(message_json) = serde_json::from_str::<Value>(message_str) {
+                                        if let Some(viewers) = message_json.get("viewers").and_then(|v| v.as_u64()) {
+                                            debug!("直播 {} 当前观众数 {}", topic, viewers);
+                                            if viewers == 0 {
+                                                if let Some(id_str) = topic.split('.').last() {
+                                                    let mut channel_pool = state.channel_pool.lock().await;
+                                                    channel_pool.retain(|channel| channel.channel_id != id_str);
+                                                    send_channels.retain(|channel| channel.channel_id != id_str);
                                                 }
-                                            } else {
-                                                debug!("主题 {} 的消息中没有 viewers 字段", topic);
                                             }
                                         } else {
-                                            error!("解析主题 {} 的消息 JSON 失败", topic);
+                                            debug!("主题 {} 的消息中没有 viewers 字段", topic);
                                         }
+                                    } else {
+                                        error!("解析主题 {} 的消息 JSON 失败", topic);
                                     }
-                                },
-                                _ => { debug!("收到未知消息类型：{}", msg_type) }
-                            }
-                        },
-                        Ok(Message::Ping(ping)) => write.send(Message::Pong(ping)).await.unwrap_or_else(|e| error!("向 WebSocket 发送 PONG 失败：{e}")),
-                        Ok(_) => {},
-                        Err(e) => {
-                            debug!("WebSocket 错误：{e}");
-                            sleep(Duration::from_secs(UPDATE_TIME)).await;
-                            break
-                        } 
+                                }
+                            },
+                            _ => { debug!("收到未知消息类型：{}", msg_type) }
+                        }
+                    },
+                    Some(Ok(Message::Ping(ping))) => {
+                        let _ = write.send(Message::Pong(ping)).await;
+                    },
+                    Some(Ok(Message::Close(frame))) => {
+                        debug!("WebSocket 被服务端关闭：{:?}", frame);
+                        sleep(Duration::from_secs(10)).await;
+                        break;
+                    },
+                    Some(Ok(_)) => {},
+                    Some(Err(e)) => {
+                        debug!("WebSocket 错误：{e}");
+                        sleep(Duration::from_secs(UPDATE_TIME)).await;
+                        break;
+                    },
+                    None => {
+                        debug!("WebSocket 连接已断开");
+                        sleep(Duration::from_secs(10)).await;
+                        break;
                     }
                 }
             }

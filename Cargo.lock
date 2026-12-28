@@ -2351,6 +2351,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "twitch-gql-rs",
+ "url",
 ]
 
 [[package]]
