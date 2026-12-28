@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-drops_ui.py - 本地浏览器 UI，控制 DropSentry 挂哪些掉宝游戏 / 代理 / 配置 / 启停。
+drops_ui.py - 本地浏览器 UI，控制 DropSentry 挂哪些掉宝游戏 / 代理 / 配置 / 启停，
+并展示当前 Twitch 掉宝活动列表与奖励详情。
 
 用法（只监听 127.0.0.1）：
     py -u tools/drops_ui.py --port 8765
@@ -15,10 +16,12 @@ import ctypes
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
+import threading
 import time
-import traceback
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -37,10 +40,25 @@ BRIDGE = pathlib.Path(__file__).resolve().parent / "ksd_gql_bridge.exe"
 BRIDGE_OUT = pathlib.Path(__file__).resolve().parent / "ksd_gql_bridge.log"
 BRIDGE_ADDR = "127.0.0.1:18765"
 BRIDGE_URL = "http://" + BRIDGE_ADDR + "/gql"
+CACHE_FILE = pathlib.Path(__file__).resolve().parent / "drops_cache.json"
 RESERVED = {"config.json", "cache.json", "cash.json", "integrity.json"}
+
+DASH_HASH = "5a4da2ab3d5b47c9f9ce864e727b2cb346af1e3ea8b897fe8f704a97ff017619"
+DETAIL_HASH = "039277bf98f3130929262cc7c6efd9c141ca3749cb6dca442fc8ead9a53f77c1"
+CAMPAIGN_TTL = 90
+DETAIL_TTL = 600
 
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+# 访问本机桥接器绝不走系统代理
+_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+_camp_lock = threading.Lock()
+_camp_state = {"data": None, "err": None, "loading": True}
+_wake = threading.Event()
+_refresher_started = False
+_detail_cache = {}
 
 
 def read_lines(p):
@@ -102,8 +120,7 @@ def miner_pid():
 
 def bridge_ok():
     try:
-        import urllib.request
-        with urllib.request.urlopen("http://" + BRIDGE_ADDR + "/health", timeout=2) as r:
+        with _LOCAL.open("http://" + BRIDGE_ADDR + "/health", timeout=2) as r:
             return r.status == 200 and r.read(2) == b"OK"
     except Exception:
         return False
@@ -209,90 +226,1069 @@ def tail_log(n=40):
         return ["读取日志失败: %s" % e]
 
 
+# ---------------------------------------------------------------------------
+# 掉宝活动：用最近一个带 1-B 票的账号，经本地 TLS 桥接器查询 Twitch GQL
+# ---------------------------------------------------------------------------
+
+def _pick_accounts(limit=6, need_uid=False):
+    """按文件新鲜度倒序，返回有 1-B 票的 (token, account, entry)。"""
+    integ = read_json(INTEGRITY, {})
+    if not isinstance(integ, dict) or not integ:
+        return []
+    try:
+        names = [n for n in os.listdir(DATA) if n.endswith(".json") and n not in RESERVED]
+        names.sort(key=lambda n: os.path.getmtime(DATA / n), reverse=True)
+    except Exception:
+        return []
+    out = []
+    for n in names[:240]:
+        try:
+            a = json.loads((DATA / n).read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        tok = a.get("access_token")
+        e = integ.get(tok) if tok else None
+        if not isinstance(e, dict) or not str(e.get("tl_r", "")).startswith("1-B"):
+            continue
+        if not e.get("integrity") or not e.get("ct"):
+            continue
+        if need_uid and not str(a.get("user_id") or ""):
+            continue
+        out.append((tok, a, e))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _gql(account, entry, op, sha, variables, timeout=15):
+    headers = {
+        "Accept": "application/json",
+        "Accept-Language": "en-US",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+        "Client-Id": account.get("client_id") or "",
+        "Origin": "https://www.twitch.tv",
+        "Referer": "https://www.twitch.tv",
+        "User-Agent": account.get("user_agent") or "",
+        "X-Device-Id": account.get("device_id") or "",
+        "Authorization": "OAuth " + account.get("access_token", ""),
+        "Content-Type": "application/json",
+        "Client-Integrity": entry.get("integrity") or "",
+        "x-kpsdk-ct": entry.get("ct") or "",
+        "x-kpsdk-cd": entry.get("cd") or "",
+        "x-kpsdk-v": entry.get("v") or "",
+        "client-session-id": entry.get("sid") or "",
+    }
+    body = {
+        "operationName": op,
+        "extensions": {"persistedQuery": {"version": 1, "sha256Hash": sha}},
+        "variables": variables,
+    }
+    req = urllib.request.Request(BRIDGE_URL, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+    with _LOCAL.open(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def fetch_campaigns():
+    accounts = _pick_accounts(limit=6)
+    if not accounts:
+        return {"ok": False, "msg": "没有可用的 1-B 签名账号（等待生产链现签）"}
+    if not bridge_ok():
+        ensure_bridge()
+    last = ""
+    for tok, a, e in accounts:
+        try:
+            j = _gql(a, e, "ViewerDropsDashboard", DASH_HASH, {"fetchRewardCampaigns": False})
+            cu = (j.get("data") or {}).get("currentUser") or {}
+            camps = cu.get("dropCampaigns")
+            if not camps:
+                last = "返回空活动列表 " + str(j.get("errors"))[:120]
+                continue
+            items = []
+            for c in camps:
+                g = c.get("game") or {}
+                items.append({
+                    "id": c.get("id") or "",
+                    "name": c.get("name") or "",
+                    "game": g.get("displayName") or "",
+                    "gameId": g.get("id") or "",
+                    "boxArt": g.get("boxArtURL") or "",
+                    "status": c.get("status") or "",
+                    "startAt": c.get("startAt") or "",
+                    "endAt": c.get("endAt") or "",
+                    "detailsURL": c.get("detailsURL") or "",
+                    "owner": (c.get("owner") or {}).get("name") or "",
+                    "connected": bool(((c.get("self") or {}).get("isAccountConnected"))),
+                })
+            active = sorted([x for x in items if x["status"] == "ACTIVE"], key=lambda x: x["endAt"])
+            ended = sorted([x for x in items if x["status"] != "ACTIVE"], key=lambda x: x["endAt"], reverse=True)
+            ordered = active + ended
+            return {
+                "ok": True,
+                "account": a.get("login") or "",
+                "fetched_at": time.time(),
+                "count": len(ordered),
+                "active": len(active),
+                "campaigns": ordered,
+            }
+        except Exception as ex:
+            last = "%s: %s" % (type(ex).__name__, str(ex)[:120])
+            continue
+    return {"ok": False, "msg": last or "拉取活动失败"}
+
+
+def fetch_campaign_detail(cid):
+    accounts = _pick_accounts(limit=6, need_uid=True)
+    if not accounts:
+        return {"ok": False, "msg": "没有带 user_id 的可用 1-B 账号"}
+    last = ""
+    for tok, a, e in accounts:
+        try:
+            j = _gql(a, e, "DropCampaignDetails", DETAIL_HASH,
+                     {"channelLogin": str(a.get("user_id")), "dropID": cid})
+            camp = ((j.get("data") or {}).get("user") or {}).get("dropCampaign")
+            if not camp:
+                last = "详情为空 " + str(j.get("errors"))[:100]
+                continue
+            drops = []
+            for d in camp.get("timeBasedDrops") or []:
+                benefits = []
+                for be in d.get("benefitEdges") or []:
+                    b = be.get("benefit") or {}
+                    benefits.append({
+                        "name": b.get("name") or "",
+                        "image": b.get("imageAssetURL") or "",
+                        "limit": be.get("entitlementLimit") or 1,
+                    })
+                drops.append({
+                    "id": d.get("id") or "",
+                    "name": d.get("name") or "",
+                    "minutes": int(d.get("requiredMinutesWatched") or 0),
+                    "subs": int(d.get("requiredSubs") or 0),
+                    "benefits": benefits,
+                })
+            drops.sort(key=lambda x: (x["minutes"], x["name"]))
+            g = camp.get("game") or {}
+            return {
+                "ok": True,
+                "id": cid,
+                "name": camp.get("name") or "",
+                "game": g.get("displayName") or "",
+                "gameSlug": g.get("slug") or "",
+                "imageURL": camp.get("imageURL") or "",
+                "description": camp.get("description") or "",
+                "startAt": camp.get("startAt") or "",
+                "endAt": camp.get("endAt") or "",
+                "status": camp.get("status") or "",
+                "detailsURL": camp.get("detailsURL") or "",
+                "connected": bool(((camp.get("self") or {}).get("isAccountConnected"))),
+                "drops": drops,
+            }
+        except Exception as ex:
+            last = "%s: %s" % (type(ex).__name__, str(ex)[:120])
+            continue
+    return {"ok": False, "msg": last or "拉取活动详情失败"}
+
+
+def _camp_refresher():
+    cached = read_json(CACHE_FILE, None)
+    if isinstance(cached, dict) and cached.get("ok") and cached.get("campaigns"):
+        with _camp_lock:
+            _camp_state["data"] = cached
+    while True:
+        with _camp_lock:
+            _camp_state["loading"] = True
+        try:
+            res = fetch_campaigns()
+        except Exception as e:
+            res = {"ok": False, "msg": "%s: %s" % (type(e).__name__, str(e)[:150])}
+        ok = bool(res.get("ok"))
+        with _camp_lock:
+            _camp_state["loading"] = False
+            if ok:
+                _camp_state["data"] = res
+                _camp_state["err"] = None
+                try:
+                    write_json(CACHE_FILE, res)
+                except Exception:
+                    pass
+            else:
+                _camp_state["err"] = res.get("msg") or "拉取活动失败"
+        _wake.wait(CAMPAIGN_TTL if ok else 15)
+        _wake.clear()
+
+
+def ensure_refresher():
+    global _refresher_started
+    if _refresher_started:
+        return
+    _refresher_started = True
+    threading.Thread(target=_camp_refresher, daemon=True).start()
+
+
+def campaigns_payload(force=False):
+    ensure_refresher()
+    if force:
+        _wake.set()
+    with _camp_lock:
+        data = _camp_state["data"]
+        err = _camp_state["err"]
+        loading = _camp_state["loading"]
+    if data:
+        out = {k: data.get(k) for k in ("campaigns", "count", "active", "account", "fetched_at")}
+        out["ok"] = True
+        out["loading"] = loading
+        out["stale"] = (time.time() - float(data.get("fetched_at") or 0)) > CAMPAIGN_TTL * 3
+        if err:
+            out["warn"] = err
+        return out
+    if err:
+        return {"ok": False, "loading": loading, "msg": err}
+    return {"ok": True, "loading": True, "campaigns": [], "count": 0, "fetched_at": 0}
+
+
+def detail_payload(cid):
+    now = time.time()
+    with _camp_lock:
+        hit = _detail_cache.get(cid)
+    if hit and now - hit[0] < DETAIL_TTL:
+        return hit[1]
+    res = fetch_campaign_detail(cid)
+    if res.get("ok"):
+        with _camp_lock:
+            if len(_detail_cache) > 300:
+                _detail_cache.clear()
+            _detail_cache[cid] = (now, res)
+    return res
+
+
 PAGE = r"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>DropSentry 掉宝控制台</title>
+<title>DropSentry · 掉宝控制台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%238b7dff'/%3E%3Cpath d='M12 4c-.5 2.6-4.8 5.5-4.8 9.8a4.8 4.8 0 0 0 9.6 0C16.8 9.5 12.5 6.6 12 4z' fill='%23fff'/%3E%3C/svg%3E">
 <style>
-:root{--bg:#111318;--card:#1a1d24;--line:#2b303b;--txt:#e6e9ef;--dim:#929baa;--acc:#5b9cff;--ok:#3ecf8e;--bad:#f26d6d;--warn:#f0b44a}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
-.wrap{max-width:1060px;margin:0 auto;padding:20px}
-h1{font-size:20px;margin:0 0 4px} .sub{color:var(--dim);font-size:12px;margin-bottom:18px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:14px}
-.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
-.stat{background:#14171d;border:1px solid var(--line);border-radius:8px;padding:10px 12px}
-.stat .k{color:var(--dim);font-size:11px}.stat .v{font-size:20px;font-weight:600;margin-top:2px}
-button{background:#252b36;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer;font-size:13px}
-button:hover{border-color:var(--acc)}button.primary{background:var(--acc);border-color:var(--acc);color:#08101c;font-weight:600}
-button.danger{background:#3a2226;border-color:#6b353b;color:#ffb3b3}button.sm{padding:2px 8px;font-size:12px}
-input[type=text],textarea{background:#11141a;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:7px 9px;font:inherit;outline:none}
-input[type=text]:focus,textarea:focus{border-color:var(--acc)}textarea{width:100%;min-height:88px;resize:vertical;font-family:ui-monospace,Consolas,monospace;font-size:12px}
-label{color:var(--dim);font-size:12px}.title{font-size:15px;font-weight:600;margin:0 0 10px}
-ul{list-style:none;padding:0;margin:0 0 10px}li{display:flex;gap:8px;align-items:center;padding:5px 8px;border-bottom:1px solid #232833}
-li:last-child{border-bottom:0}.idx{color:var(--dim);width:26px;font-size:12px}.gname{flex:1}
-.gname input{width:100%;padding:3px 6px}.hint{color:var(--dim);font-size:12px;margin-top:8px}
-.msg{font-size:12px;min-height:18px;color:var(--ok)}.msg.err{color:var(--bad)}
-pre{background:#0d0f14;border:1px solid var(--line);border-radius:6px;padding:10px;margin:0;max-height:260px;overflow:auto;font:12px/1.45 ui-monospace,Consolas,monospace;color:#b9c4d4}
-.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px}
-</style></head><body><div class="wrap">
-<h1>DropSentry 掉宝控制台</h1><div class="sub">本地服务 · 修改游戏/代理后需重启挂机才生效 · 签名表自动随挂机注入</div>
-<div class="card"><div class="grid" id="stats"></div>
-<div class="row" style="margin-top:14px">
-<button class="primary" id="btnStart">启动挂机</button><button class="danger" id="btnStop">停止</button>
-<button id="btnRestart">重启</button><label><input type="checkbox" id="chkDebug"> --debug</label>
-<span id="msg" class="msg"></span></div></div>
-<div class="card"><div class="title">挂什么掉宝（游戏优先级：越靠上越优先）</div>
-<ul id="games"></ul>
-<div class="row"><input type="text" id="newGame" placeholder="输入游戏名，回车添加；支持一次粘贴多个（每行一个）" style="flex:1;min-width:240px">
-<button id="btnAdd">添加</button><button id="btnGamesOnly">仅保存</button><button class="primary" id="btnGamesRestart">保存并重启挂机</button></div>
-<div class="hint">DropSentry 启动时会一次性读取 games.txt；改完点「保存并重启挂机」立即生效。</div></div>
-<div class="card"><div class="title">代理列表（每行一个）</div>
-<textarea id="proxies" spellcheck="false"></textarea>
-<div class="row" style="margin-top:8px"><button id="btnProxiesOnly">仅保存</button><button class="primary" id="btnProxiesRestart">保存并重启挂机</button></div></div>
-<div class="card"><div class="title">其他设置</div>
-<div class="row" style="margin-bottom:8px"><label>Discord Webhook</label><input type="text" id="webhook" style="flex:1;min-width:260px" placeholder="留空关闭通知"></div>
-<div class="row"><label><input type="checkbox" id="autostart"> 开机自启</label><button id="btnCfg">保存设置</button></div></div>
-<div class="card"><div class="row"><div class="title" style="margin:0;flex:1">运行日志（app.log 末尾）</div>
-<button id="btnLog">刷新日志</button></div><pre id="log" style="margin-top:10px"></pre></div>
-</div><script>
-let S=null;
-const $=id=>document.getElementById(id);
-function say(t,err){const m=$('msg');m.textContent=t;m.className='msg'+(err?' err':'');setTimeout(()=>{if(m.textContent===t)m.textContent=''},6000)}
-async function api(path,body){const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});const d=await r.json();if(!r.ok||d.ok===false)throw new Error(d.msg||d.error||'请求失败');return d}
-function renderStats(){const s=S.status;
-$('stats').innerHTML=[
- ['挂机状态',`<span class="dot" style="background:${s.running?'var(--ok)':'var(--bad)'}"></span>${s.running?'运行中':'已停止'}${s.pid?' #'+s.pid:''}`],
- ['活跃账号',s.active_accounts],['已签 integrity',s.integrity_signed],['失败标记',s.failed_marked],
- ['游戏数',S.games.length],['代理数',S.proxies.length]
-].map(([k,v])=>`<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
-$('chkDebug').checked=s.debug;
-$('btnStart').disabled=s.running;$('btnStop').disabled=!s.running;$('btnRestart').disabled=!s.running}
-function renderGames(){$('games').innerHTML=S.games.map((g,i)=>`<li><span class="idx">${i+1}</span>
-<input type="text" data-g="${i}" value="${g.replace(/"/g,'&quot;')}">
-<button class="sm" data-up="${i}" ${i===0?'disabled':''}>上移</button>
-<button class="sm" data-down="${i}" ${i===S.games.length-1?'disabled':''}>下移</button>
-<button class="sm danger" data-del="${i}">删除</button></li>`).join('')||'<div class="hint">（空，添加游戏后才会挂掉宝）</div>'}
-function collectGames(){return [...document.querySelectorAll('input[data-g]')].map(e=>e.value.trim()).filter(Boolean)}
-async function refresh(){S=await api('/api/state');renderStats();renderGames();
-$('proxies').value=S.proxies.join('\n');$('webhook').value=S.config.discord_webhook_url;$('autostart').checked=S.config.autostart;
-await refreshLog()}
-async function refreshLog(){const lines=await api('/api/log?lines=40');$('log').textContent=Array.isArray(lines)?lines.join('\n'):lines}
-async function saveGames(restart){const games=collectGames();const d=await api('/api/games',{games,restart});say(d.msg);await refresh()}
-async function saveProxies(restart){const proxies=$('proxies').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);const d=await api('/api/proxies',{proxies,restart});say(d.msg);await refresh()}
-async function act(a){const d=await api('/api/miner',{action:a,debug:$('chkDebug').checked});say(d.msg);await refresh()}
-$('games').addEventListener('click',e=>{const t=e.target;
- if(t.dataset.up!==undefined){const i=+t.dataset.up,g=collectGames();[g[i-1],g[i]]=[g[i],g[i-1]];S.games=g;renderGames()}
- else if(t.dataset.down!==undefined){const i=+t.dataset.down,g=collectGames();[g[i+1],g[i]]=[g[i],g[i+1]];S.games=g;renderGames()}
- else if(t.dataset.del!==undefined){S.games=collectGames().filter((_,j)=>j!==+t.dataset.del);renderGames()}});
-function addGame(){const v=$('newGame').value.trim();if(!v)return;S.games=[...collectGames(),...v.split(/\r?\n/).map(x=>x.trim()).filter(Boolean)];$('newGame').value='';renderGames()}
-$('btnAdd').onclick=addGame;$('newGame').addEventListener('keydown',e=>{if(e.key==='Enter')addGame()});
-$('btnGamesOnly').onclick=()=>saveGames(false);$('btnGamesRestart').onclick=()=>saveGames(true);
-$('btnProxiesOnly').onclick=()=>saveProxies(false);$('btnProxiesRestart').onclick=()=>saveProxies(true);
-$('btnStart').onclick=()=>act('start');$('btnStop').onclick=()=>act('stop');$('btnRestart').onclick=()=>act('restart');
-$('btnCfg').onclick=async()=>{const d=await api('/api/config',{autostart:$('autostart').checked,discord_webhook_url:$('webhook').value.trim()});say(d.msg);await refresh()};
-$('btnLog').onclick=refreshLog;
-refresh().catch(e=>say('加载失败: '+e.message,true));setInterval(()=>{refresh().catch(()=>{})},15000);
-</script></body></html>"""
+:root{
+  --bg:#0a0c13;--card:rgba(255,255,255,.045);--card2:rgba(255,255,255,.075);
+  --line:rgba(255,255,255,.085);--line2:rgba(255,255,255,.17);
+  --txt:#eef1f8;--dim:#8e97ad;--mute:#626c86;
+  --acc:#8b7dff;--acc2:#4cc9f0;--ok:#34d399;--bad:#fb7185;--warn:#fbbf24;
+  --grad:linear-gradient(135deg,#8b7dff 0%,#5b8cff 48%,#38bdf8 100%);
+}
+*{box-sizing:border-box}
+html{scrollbar-color:#2a3048 transparent}
+html,body{margin:0}
+body{background:var(--bg);color:var(--txt);font:14px/1.55 "Segoe UI",-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;min-height:100vh;overflow-x:hidden;-webkit-font-smoothing:antialiased}
+body::before{content:"";position:fixed;inset:0;z-index:-2;pointer-events:none;background:
+ radial-gradient(900px 520px at 6% -8%,rgba(124,92,255,.22),transparent 62%),
+ radial-gradient(820px 520px at 102% -2%,rgba(56,189,248,.14),transparent 58%),
+ radial-gradient(700px 500px at 50% 112%,rgba(236,72,153,.08),transparent 62%),var(--bg)}
+body::after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background-image:linear-gradient(rgba(255,255,255,.024) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.024) 1px,transparent 1px);background-size:46px 46px;-webkit-mask-image:radial-gradient(circle at 50% 0%,#000,transparent 72%);mask-image:radial-gradient(circle at 50% 0%,#000,transparent 72%)}
+::selection{background:rgba(139,125,255,.4)}
+
+.topbar{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:16px;justify-content:space-between;flex-wrap:wrap;padding:13px 28px;background:rgba(10,12,19,.74);backdrop-filter:blur(18px) saturate(1.35);-webkit-backdrop-filter:blur(18px) saturate(1.35);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:12px}
+.logo{width:38px;height:38px;border-radius:12px;background:var(--grad);display:flex;align-items:center;justify-content:center;color:#0a0c14;box-shadow:0 8px 22px rgba(91,140,255,.35);flex:none}
+.brand-name{font-size:17px;font-weight:800;letter-spacing:.3px;line-height:1.1}
+.brand-sub{font-size:11.5px;color:var(--dim);margin-top:2px}
+.top-actions{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.pill{display:inline-flex;align-items:center;gap:7px;height:32px;padding:0 12px;border-radius:999px;border:1px solid var(--line);background:rgba(255,255,255,.04);font-size:12.5px;font-weight:600;white-space:nowrap}
+.pill .dot{width:8px;height:8px;border-radius:50%;background:var(--mute)}
+.pill.on{border-color:rgba(52,211,153,.35);background:rgba(52,211,153,.1);color:#6ee7b7}
+.pill.on .dot{background:var(--ok);box-shadow:0 0 0 0 rgba(52,211,153,.55);animation:pulse 1.8s infinite}
+.pill.off{color:#fda4af;border-color:rgba(251,113,133,.28);background:rgba(251,113,133,.07)}
+.pill.off .dot{background:var(--bad)}
+.pill.bridge{color:var(--dim);font-weight:500}
+.pill.bridge.ok{color:#7dd3fc;border-color:rgba(56,189,248,.28)}
+.pill.bridge.bad{color:#fda4af;border-color:rgba(251,113,133,.35)}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(52,211,153,.5)}70%{box-shadow:0 0 0 7px rgba(52,211,153,0)}100%{box-shadow:0 0 0 0 rgba(52,211,153,0)}}
+
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:34px;padding:0 14px;border-radius:10px;border:1px solid var(--line2);background:rgba(255,255,255,.05);color:var(--txt);font:600 13px inherit;cursor:pointer;transition:.18s;white-space:nowrap;text-decoration:none}
+.btn:hover{background:rgba(255,255,255,.1);transform:translateY(-1px)}
+.btn:active{transform:translateY(0)}
+.btn:disabled{opacity:.36;cursor:not-allowed;transform:none;box-shadow:none}
+.btn.primary{background:var(--grad);border-color:transparent;color:#080b14;box-shadow:0 6px 20px rgba(91,140,255,.3)}
+.btn.primary:hover{filter:brightness(1.08)}
+.btn.danger{color:#fecdd3;border-color:rgba(251,113,133,.32);background:rgba(251,113,133,.09)}
+.btn.danger:hover{background:rgba(251,113,133,.18)}
+.btn.sm{height:30px;padding:0 11px;font-size:12px;border-radius:9px}
+.btn svg{width:13px;height:13px;flex:none}
+
+.switch{position:relative;display:inline-flex;align-items:center;gap:7px;font-size:12.5px;color:var(--dim);cursor:pointer;user-select:none}
+.switch input{position:absolute;opacity:0;width:0;height:0}
+.switch .track{width:32px;height:18px;border-radius:999px;background:rgba(255,255,255,.12);border:1px solid var(--line);transition:.2s;position:relative;flex:none}
+.switch .track::after{content:"";position:absolute;left:2px;top:2px;width:12px;height:12px;border-radius:50%;background:#a3acc2;transition:.2s}
+.switch input:checked + .track{background:rgba(139,125,255,.55);border-color:rgba(139,125,255,.7)}
+.switch input:checked + .track::after{left:16px;background:#fff}
+
+.wrap{max-width:1260px;margin:0 auto;padding:22px 28px 60px}
+.stats{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-bottom:20px}
+.stat{position:relative;overflow:hidden;background:var(--card);border:1px solid var(--line);border-radius:15px;padding:13px 15px;transition:.2s}
+.stat:hover{border-color:var(--line2);transform:translateY(-2px)}
+.stat .glow{position:absolute;right:-24px;top:-24px;width:84px;height:84px;border-radius:50%;background:var(--grad);opacity:.12;filter:blur(8px);pointer-events:none}
+.stat .lbl{display:flex;align-items:center;gap:7px;color:var(--dim);font-size:12px}
+.stat .lbl svg{width:14px;height:14px;opacity:.85}
+.stat .val{font-size:23px;font-weight:700;margin-top:6px;letter-spacing:.2px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.stat .val.small{font-size:16px;margin-top:9px;display:flex;align-items:center;gap:8px}
+.stat .pid{font:500 11px ui-monospace,Consolas,monospace;color:var(--mute);background:rgba(255,255,255,.06);padding:1px 6px;border-radius:6px}
+.sdot{width:9px;height:9px;border-radius:50%;flex:none;background:var(--bad)}
+.sdot.on{background:var(--ok);box-shadow:0 0 10px rgba(52,211,153,.8)}
+.sdot.off{background:var(--bad)}
+
+.tabs{display:inline-flex;gap:4px;padding:4px;border-radius:13px;background:rgba(255,255,255,.038);border:1px solid var(--line);margin-bottom:18px}
+.tab{display:inline-flex;align-items:center;gap:7px;height:34px;padding:0 15px;border:0;border-radius:10px;background:transparent;color:var(--dim);font:600 13px inherit;cursor:pointer;transition:.18s}
+.tab:hover{color:var(--txt);background:rgba(255,255,255,.05)}
+.tab.active{background:var(--grad);color:#080b14;box-shadow:0 4px 14px rgba(91,140,255,.25)}
+.tab .cnt{font-size:11px;padding:1px 7px;border-radius:999px;background:rgba(255,255,255,.12);font-weight:600}
+.tab.active .cnt{background:rgba(8,11,20,.18);color:#080b14}
+.tab svg{width:14px;height:14px}
+.panel{animation:fade .22s ease}
+.hidden{display:none!important}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+
+.toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:15px}
+.search{position:relative;flex:1;min-width:220px;max-width:380px}
+.search input{width:100%;height:38px;border-radius:11px;border:1px solid var(--line);background:rgba(255,255,255,.05);padding:0 12px 0 36px;color:var(--txt);font:inherit;outline:none;transition:.18s}
+.search input::placeholder{color:var(--mute)}
+.search input:focus{border-color:rgba(139,125,255,.65);box-shadow:0 0 0 3px rgba(139,125,255,.14)}
+.search svg{position:absolute;left:12px;top:12px;width:14px;height:14px;color:var(--dim);pointer-events:none}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chip{display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 12px;border-radius:999px;border:1px solid var(--line);background:rgba(255,255,255,.035);color:var(--dim);font:500 12.5px inherit;cursor:pointer;transition:.16s;white-space:nowrap}
+.chip:hover{color:var(--txt);border-color:var(--line2)}
+.chip.active{background:rgba(139,125,255,.18);border-color:rgba(139,125,255,.55);color:#ddd8ff;font-weight:600}
+.chip .n{font-size:11px;padding:0 6px;border-radius:999px;background:rgba(255,255,255,.09);min-width:20px;text-align:center}
+.chip.active .n{background:rgba(139,125,255,.32);color:#fff}
+.tool-right{margin-left:auto;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.meta{font-size:12px;color:var(--mute)}
+
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(272px,1fr));gap:12px}
+.camp{display:flex;gap:12px;padding:12px;border-radius:15px;background:var(--card);border:1px solid var(--line);cursor:pointer;transition:.2s;position:relative;overflow:hidden;animation:rise .32s ease both}
+.camp:hover{background:var(--card2);border-color:rgba(139,125,255,.5);transform:translateY(-3px);box-shadow:0 14px 34px rgba(0,0,0,.38)}
+.camp:active{transform:translateY(-1px)}
+@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.camp-art{width:66px;height:88px;border-radius:11px;overflow:hidden;flex:none;position:relative;background:linear-gradient(135deg,#262c4a,#181c30);box-shadow:0 6px 16px rgba(0,0,0,.35)}
+.camp-art img{width:100%;height:100%;object-fit:cover;display:block}
+.camp-art .ph{position:absolute;inset:0;display:none;align-items:center;justify-content:center;font-weight:800;font-size:22px;color:rgba(255,255,255,.55)}
+.camp-body{flex:1;min-width:0;display:flex;flex-direction:column}
+.camp-game{font-size:11.5px;font-weight:600;color:#a5b4fc;letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.camp-title{font-size:14px;font-weight:650;margin:3px 0 0;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:38px}
+.camp-foot{margin-top:auto;display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:6px}
+.badge{font-size:11px;padding:2px 8px;border-radius:999px;font-weight:600;white-space:nowrap;border:1px solid transparent}
+.b-active{background:rgba(52,211,153,.13);color:#5eead4;border-color:rgba(52,211,153,.28)}
+.b-soon{background:rgba(251,191,36,.13);color:#fcd34d;border-color:rgba(251,191,36,.3)}
+.b-end{background:rgba(255,255,255,.05);color:var(--mute);border-color:var(--line)}
+.camp-time{font-size:11.5px;color:var(--dim);white-space:nowrap;font-variant-numeric:tabular-nums}
+.camp.ended{opacity:.62}
+.camp.ended:hover{opacity:.95}
+.camp.ended .camp-art img{filter:grayscale(.6)}
+
+.skel{height:114px;border-radius:15px;border:1px solid var(--line);background:linear-gradient(100deg,rgba(255,255,255,.035) 30%,rgba(255,255,255,.085) 50%,rgba(255,255,255,.035) 70%);background-size:200% 100%;animation:shim 1.3s infinite linear}
+@keyframes shim{0%{background-position:180% 0}100%{background-position:-20% 0}}
+.empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:54px 20px;border-radius:16px;border:1px dashed var(--line2);background:rgba(255,255,255,.02);color:var(--dim);text-align:center}
+.empty svg{width:34px;height:34px;opacity:.4}
+.empty b{color:var(--txt);font-size:15px}
+.empty span{font-size:12.5px;max-width:460px}
+.empty .btn{margin-top:4px}
+
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 20px;margin-bottom:14px}
+.card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px}
+.card-title{font-size:15px;font-weight:700;letter-spacing:.2px}
+.card-sub{font-size:12px;color:var(--dim);margin-top:2px}
+.count-badge{font-size:11.5px;font-weight:600;color:#c7d2fe;background:rgba(139,125,255,.14);border:1px solid rgba(139,125,255,.28);padding:2px 9px;border-radius:999px}
+.cols{display:grid;grid-template-columns:1.15fr .85fr;gap:14px;align-items:start}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hint{font-size:12px;color:var(--mute)}
+
+.game-list{list-style:none;padding:0;margin:0 0 12px;display:flex;flex-direction:column;gap:6px}
+.gitem{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:11px;background:rgba(255,255,255,.03);border:1px solid transparent;transition:.15s}
+.gitem:hover{background:rgba(255,255,255,.055);border-color:var(--line)}
+.gitem.drag{opacity:.4}
+.grip{color:var(--mute);font-size:12px;letter-spacing:-2px;width:12px;flex:none;user-select:none;cursor:grab}
+.gidx{width:22px;height:22px;border-radius:7px;background:rgba(139,125,255,.16);color:#c7d2fe;font-size:11.5px;font-weight:700;display:flex;align-items:center;justify-content:center;flex:none;font-variant-numeric:tabular-nums}
+.ginput{flex:1;min-width:0;height:32px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--txt);padding:0 8px;font:600 13.5px inherit;outline:none;transition:.15s}
+.ginput:focus{background:rgba(0,0,0,.28);border-color:rgba(139,125,255,.55)}
+.gbtn{width:27px;height:27px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--dim);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:.15s;flex:none;font-size:13px}
+.gbtn:hover:not(:disabled){background:rgba(255,255,255,.08);color:var(--txt);border-color:var(--line)}
+.gbtn:disabled{opacity:.25;cursor:default}
+.gbtn.del:hover{background:rgba(251,113,133,.14);color:#fda4af;border-color:rgba(251,113,133,.3)}
+.gbtn svg{width:13px;height:13px}
+
+.field{display:flex;gap:9px;flex-wrap:wrap;align-items:center}
+input[type=text],textarea{background:rgba(0,0,0,.25);color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:8px 11px;font:inherit;outline:none;transition:.16s}
+input[type=text]:focus,textarea:focus{border-color:rgba(139,125,255,.65);box-shadow:0 0 0 3px rgba(139,125,255,.12)}
+input[type=text]::placeholder,textarea::placeholder{color:var(--mute)}
+.add-row{display:flex;gap:8px;margin-bottom:12px}
+.add-row input{flex:1;min-width:0;height:36px}
+.code-area{width:100%;min-height:120px;resize:vertical;font:12.5px/1.55 ui-monospace,Consolas,monospace;tab-size:2}
+.card-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+.form-row{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding:9px 0;border-bottom:1px dashed rgba(255,255,255,.06)}
+.form-row:last-child{border-bottom:0;padding-bottom:0}
+.form-row label.fl{font-size:12.5px;color:var(--dim);min-width:120px}
+.form-row input[type=text]{flex:1;min-width:220px;height:36px}
+
+.terminal{background:#07090f;border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:0;max-height:430px;overflow:auto;font:12px/1.55 ui-monospace,Consolas,"Cascadia Mono",monospace;color:#93a0b8;white-space:pre-wrap;word-break:break-all}
+.terminal .l.err{color:#fda4af}
+.terminal .l.warn{color:#fcd34d}
+.terminal .l.dbg{color:#56617a}
+
+.modal{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;padding:22px;background:rgba(4,5,9,.72);backdrop-filter:blur(7px);-webkit-backdrop-filter:blur(7px);opacity:0;pointer-events:none;transition:.2s}
+.modal.open{opacity:1;pointer-events:auto}
+.modal-card{position:relative;width:min(800px,100%);max-height:88vh;overflow:auto;background:#11141f;border:1px solid var(--line2);border-radius:20px;box-shadow:0 34px 90px rgba(0,0,0,.65);transform:translateY(12px) scale(.985);transition:.22s cubic-bezier(.2,.8,.3,1)}
+.modal.open .modal-card{transform:none}
+.modal-x{position:absolute;right:14px;top:14px;z-index:5;width:32px;height:32px;border-radius:50%;border:1px solid rgba(255,255,255,.18);background:rgba(10,12,20,.55);color:#e5e9f2;font-size:19px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:.15s;backdrop-filter:blur(6px)}
+.modal-x:hover{background:rgba(255,255,255,.16);transform:rotate(90deg)}
+.m-hero{position:relative;min-height:150px;padding:22px 24px 20px;display:flex;gap:16px;align-items:flex-end;overflow:hidden;border-bottom:1px solid var(--line)}
+.m-hero .bg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;filter:blur(26px) saturate(1.25);opacity:.34;transform:scale(1.25);pointer-events:none}
+.m-hero .shade{position:absolute;inset:0;background:linear-gradient(180deg,rgba(17,20,31,.15),rgba(17,20,31,.94))}
+.m-hero-in{position:relative;z-index:1;display:flex;gap:15px;align-items:flex-end;width:100%}
+.m-art{width:82px;height:109px;border-radius:12px;object-fit:cover;flex:none;border:1px solid rgba(255,255,255,.22);box-shadow:0 12px 28px rgba(0,0,0,.55);background:#1a1e32}
+.m-game{font-size:12px;font-weight:700;color:#a5b4fc;letter-spacing:.3px}
+.m-title{font-size:20px;font-weight:800;margin:3px 0 7px;line-height:1.25}
+.m-meta{display:flex;align-items:center;gap:9px;flex-wrap:wrap;font-size:12px;color:var(--dim)}
+.m-body{padding:18px 24px 24px}
+.m-desc{color:#b6c0d4;font-size:13.5px;line-height:1.75;margin:0 0 16px;white-space:pre-line}
+.m-sec{display:flex;align-items:center;gap:8px;margin:0 0 10px;font-size:13px;font-weight:700;letter-spacing:.2px}
+.m-sec .n{font-size:11px;color:var(--dim);font-weight:500}
+.drop{display:flex;align-items:center;gap:13px;padding:10px 12px;border-radius:13px;background:rgba(255,255,255,.035);border:1px solid var(--line);margin-bottom:8px;transition:.15s}
+.drop:hover{background:rgba(255,255,255,.06);border-color:var(--line2)}
+.drop-thumbs{display:flex;gap:4px;flex:none}
+.drop-thumb{width:52px;height:52px;border-radius:11px;object-fit:cover;background:linear-gradient(135deg,#232843,#191d30);border:1px solid var(--line);flex:none}
+.drop-thumb.ph{display:flex;align-items:center;justify-content:center;color:var(--mute)}
+.drop-thumb.ph svg{width:20px;height:20px}
+.drop-main{flex:1;min-width:0}
+.drop-name{font-weight:650;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.drop-ben{font-size:12px;color:var(--dim);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.drop-min{margin-left:auto;flex:none;font-size:12px;font-weight:650;color:#c7d2fe;background:rgba(139,125,255,.13);border:1px solid rgba(139,125,255,.3);padding:4px 10px;border-radius:999px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.m-foot{margin-top:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.m-note{color:var(--mute);font-size:12px}
+.m-loading{padding:26px 24px;display:flex;flex-direction:column;gap:10px}
+.m-loading .skel{height:58px;border-radius:13px}
+
+.toast{position:fixed;left:50%;bottom:26px;z-index:80;transform:translate(-50%,16px);background:#1b2033;border:1px solid var(--line2);color:var(--txt);padding:9px 16px;border-radius:11px;font-size:13px;font-weight:500;box-shadow:0 16px 40px rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:.22s}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.toast.err{border-color:rgba(251,113,133,.5);color:#fecdd3}
+
+@media (max-width:1060px){.stats{grid-template-columns:repeat(3,minmax(0,1fr))}.cols{grid-template-columns:1fr}}
+@media (max-width:640px){
+ .topbar{padding:11px 14px}.wrap{padding:16px 14px 50px}
+ .stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+ .grid{grid-template-columns:1fr}
+ .tab{padding:0 11px;font-size:12.5px}
+ .tool-right{width:100%;margin-left:0;justify-content:space-between}
+ .m-title{font-size:17px}
+}
+</style></head><body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo"><svg viewBox="0 0 24 24" width="21" height="21" fill="currentColor"><path d="M12 2.2c-.5 2.9-5.6 6.2-5.6 11.3a5.6 5.6 0 0 0 11.2 0c0-5.1-5.1-8.4-5.6-11.3z"/><path d="M9.3 14.5c0 1.6 1.2 2.7 2.7 2.9" fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="1.4" stroke-linecap="round"/></svg></div>
+    <div><div class="brand-name">DropSentry</div><div class="brand-sub">Twitch 掉宝控制台</div></div>
+  </div>
+  <div class="top-actions">
+    <span class="pill" id="pillBridge"><span class="dot"></span>TLS 桥接</span>
+    <span class="pill" id="pillStatus"><span class="dot"></span><span id="pillStatusTxt">检测中</span></span>
+    <label class="switch" title="开启后日志输出连接细节"><input type="checkbox" id="chkDebug"><span class="track"></span><span>debug</span></label>
+    <button class="btn primary" id="btnStart"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>启动挂机</button>
+    <button class="btn" id="btnRestart"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>重启</button>
+    <button class="btn danger" id="btnStop"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>停止</button>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="stats" id="stats"></section>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="drops"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 12 20 22 4 22 4 12"/><rect x="2" y="7" width="20" height="5"/><line x1="12" y1="22" x2="12" y2="7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg>掉宝活动<span class="cnt" id="tabDropCnt">–</span></button>
+    <button class="tab" data-tab="games"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="12" x2="10" y2="12"/><line x1="8" y1="10" x2="8" y2="14"/><circle cx="15" cy="13" r="1"/><circle cx="18" cy="11" r="1"/><path d="M17.3 5H6.7a4 4 0 0 0-4 3.6L2 14a4 4 0 0 0 4 4h.5l1.5-2h8l1.5 2h.5a4 4 0 0 0 4-4l-.7-5.4A4 4 0 0 0 17.3 5z"/></svg>挂机设置</button>
+    <button class="tab" data-tab="logs"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>日志与设置</button>
+  </nav>
+
+  <section class="panel" id="panel-drops">
+    <div class="toolbar">
+      <div class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.6" y2="16.6"/></svg><input type="text" id="campSearch" placeholder="搜索游戏或活动名…"></div>
+      <div class="chips" id="campChips">
+        <button class="chip active" data-f="all">全部<span class="n" id="nAll">0</span></button>
+        <button class="chip" data-f="active">进行中<span class="n" id="nActive">0</span></button>
+        <button class="chip" data-f="soon">24h 内结束<span class="n" id="nSoon">0</span></button>
+        <button class="chip" data-f="ended">已结束<span class="n" id="nEnded">0</span></button>
+      </div>
+      <div class="tool-right"><span class="meta" id="campMeta"></span><button class="btn sm" id="btnRefreshCamp">刷新</button></div>
+    </div>
+    <div class="grid" id="campGrid"></div>
+  </section>
+
+  <section class="panel hidden" id="panel-games">
+    <div class="cols">
+      <div class="card">
+        <div class="card-head"><div><div class="card-title">挂机游戏优先级</div><div class="card-sub">越靠上越优先，命中后自动挂该分类直播</div></div><span class="count-badge" id="gameCount">0 个</span></div>
+        <ul class="game-list" id="games"></ul>
+        <div class="add-row"><input type="text" id="newGame" placeholder="输入游戏名回车添加，支持多行粘贴"><button class="btn" id="btnAdd">添加</button></div>
+        <div class="card-foot"><span class="hint">DropSentry 只在启动时读取 games.txt</span><div class="row"><button class="btn" id="btnGamesOnly">仅保存</button><button class="btn primary" id="btnGamesRestart">保存并重启挂机</button></div></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><div class="card-title">代理列表</div><div class="card-sub">每行一个，按顺序轮换</div></div><span class="count-badge" id="proxyCount">0 条</span></div>
+        <textarea id="proxies" class="code-area" spellcheck="false"></textarea>
+        <div class="card-foot"><span class="hint">当前 GQL 走本地 TLS 桥接器</span><div class="row"><button class="btn" id="btnProxiesOnly">仅保存</button><button class="btn primary" id="btnProxiesRestart">保存并重启挂机</button></div></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel hidden" id="panel-logs">
+    <div class="card">
+      <div class="card-head"><div><div class="card-title">其他设置</div><div class="card-sub">写入 data/config.json</div></div></div>
+      <div class="form-row"><label class="fl">Discord Webhook</label><input type="text" id="webhook" placeholder="留空关闭通知"></div>
+      <div class="form-row"><label class="switch"><input type="checkbox" id="autostart"><span class="track"></span><span>开机自启</span></label><button class="btn primary" id="btnCfg">保存设置</button></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div><div class="card-title">运行日志</div><div class="card-sub">app.log 最新内容</div></div>
+      <div class="row">
+        <label class="switch"><input type="checkbox" id="chkDebugLines"><span class="track"></span><span>显示 DEBUG</span></label>
+        <button class="btn sm" id="btnLog">刷新</button>
+      </div></div>
+      <pre class="terminal" id="log"></pre>
+    </div>
+  </section>
+</main>
+
+<div class="modal" id="modal"><div class="modal-card"><button class="modal-x" id="modalClose" aria-label="关闭">×</button><div id="modalContent"></div></div></div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const hiBox = u => (u || '').replace('-120x160.jpg', '-285x380.jpg');
+
+let S = null;
+let editorReady = false;
+let campData = null;
+let campLoading = true;
+let campErr = '';
+let campFetchedAt = 0;
+let filter = 'all';
+let search = '';
+let modalId = null;
+let modalCamp = null;
+let detailCache = {};
+let logLines = [];
+let busy = false;
+let hashTabDone = false;
+let hashCampDone = false;
+
+const ICON = {
+  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>',
+  users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+  alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
+  game: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="12" x2="10" y2="12"/><line x1="8" y1="10" x2="8" y2="14"/><circle cx="15" cy="13" r="1"/><circle cx="18" cy="11" r="1"/><path d="M17.3 5H6.7a4 4 0 0 0-4 3.6L2 14a4 4 0 0 0 4 4h.5l1.5-2h8l1.5 2h.5a4 4 0 0 0 4-4l-.7-5.4A4 4 0 0 0 17.3 5z"/></svg>',
+  globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
+  box: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>',
+  gift: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 12 20 22 4 22 4 12"/><rect x="2" y="7" width="20" height="5"/><line x1="12" y1="22" x2="12" y2="7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg>',
+  search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.6" y2="16.6"/></svg>'
+};
+
+function toast(msg, err){
+  const t = $('toast');
+  t.textContent = msg;
+  t.className = 'toast show' + (err ? ' err' : '');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { t.className = 'toast'; }, 3200);
+}
+
+async function api(path, body){
+  const r = await fetch(path, body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {});
+  const d = await r.json();
+  if (!r.ok || d.ok === false) throw new Error(d.msg || d.error || '请求失败');
+  return d;
+}
+
+function campaignState(c){
+  const now = Date.now();
+  const end = c.endAt ? Date.parse(c.endAt) : 0;
+  const start = c.startAt ? Date.parse(c.startAt) : 0;
+  if (c.status === 'ACTIVE' && (!end || end > now) && (!start || start <= now)) {
+    const left = end - now;
+    const soon = end && left < 24 * 3600 * 1000;
+    return {key: soon ? 'soon' : 'active', label: soon ? '即将结束' : '进行中', left: left, end: end};
+  }
+  if (start && start > now && c.status === 'ACTIVE') {
+    return {key: 'active', label: '即将开始', left: 0, end: end, upcoming: true};
+  }
+  return {key: 'ended', label: '已结束', left: 0, end: end};
+}
+
+function fmtLeft(ms){
+  const d = Math.floor(ms / 86400000), h = Math.floor((ms % 86400000) / 3600000), m = Math.floor((ms % 3600000) / 60000);
+  if (d > 0) return d + ' 天 ' + h + ' 小时';
+  if (h > 0) return h + ' 小时 ' + m + ' 分';
+  return Math.max(1, m) + ' 分钟';
+}
+
+function fmtDate(s){
+  if (!s) return '';
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return s;
+  return d.toLocaleString('zh-CN', {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false});
+}
+
+function fmtMinutes(m){
+  m = Number(m) || 0;
+  if (!m) return '—';
+  const h = Math.floor(m / 60), r = m % 60;
+  if (h && r) return h + ' 小时 ' + r + ' 分';
+  if (h) return h + ' 小时';
+  return m + ' 分钟';
+}
+
+/* ---------------- state / stats ---------------- */
+function renderStats(){
+  const s = S.status;
+  const bridge = s.bridge_ok;
+  const pb = $('pillBridge');
+  pb.className = 'pill bridge ' + (bridge ? 'ok' : 'bad');
+  pb.innerHTML = '<span class="dot" style="background:' + (bridge ? 'var(--acc2)' : 'var(--bad)') + '"></span>' + (bridge ? 'TLS 桥接正常' : 'TLS 桥接离线');
+
+  const ps = $('pillStatus');
+  ps.className = 'pill ' + (s.running ? 'on' : 'off');
+  $('pillStatusTxt').textContent = s.running ? '挂机运行中' : '挂机已停止';
+
+  const items = [
+    ['挂机状态', '<span class="sdot ' + (s.running ? 'on' : 'off') + '"></span>' + (s.running ? '运行中' : '已停止') + (s.pid ? '<span class="pid">#' + s.pid + '</span>' : ''), 'small', ''],
+    ['活跃账号', (s.active_accounts || 0).toLocaleString(), '', ICON.users],
+    ['已签 integrity', (s.integrity_signed || 0).toLocaleString(), '', ICON.shield],
+    ['失败标记', (s.failed_marked || 0).toLocaleString(), '', ICON.alert],
+    ['游戏数', (S.games || []).length, '', ICON.game],
+    ['代理数', (S.proxies || []).length, '', ICON.globe]
+  ];
+  $('stats').innerHTML = items.map(([k, v, cls, ic]) =>
+    '<div class="stat"><div class="glow"></div><div class="lbl">' + (ic || '') + '<span>' + k + '</span></div><div class="val ' + cls + '">' + v + '</div></div>'
+  ).join('');
+
+  $('btnStart').disabled = s.running || busy;
+  $('btnStop').disabled = !s.running || busy;
+  $('btnRestart').disabled = !s.running || busy;
+}
+
+async function loadState(){
+  const st = await api('/api/state');
+  S = st;
+  renderStats();
+  if (!editorReady) {
+    $('chkDebug').checked = st.status.debug;
+    renderGames();
+    $('proxies').value = st.proxies.join('\n');
+    $('proxyCount').textContent = st.proxies.length + ' 条';
+    $('webhook').value = st.config.discord_webhook_url || '';
+    $('autostart').checked = !!st.config.autostart;
+    editorReady = true;
+  }
+}
+
+/* ---------------- games / proxies ---------------- */
+function renderGames(){
+  const gs = S.games || [];
+  $('gameCount').textContent = gs.length + ' 个';
+  $('games').innerHTML = gs.map((g, i) =>
+    '<li class="gitem" data-i="' + i + '">' +
+      '<span class="grip">⋮⋮</span><span class="gidx">' + (i + 1) + '</span>' +
+      '<input class="ginput" data-g="' + i + '" value="' + esc(g) + '">' +
+      '<button class="gbtn" data-up="' + i + '" title="上移"' + (i === 0 ? ' disabled' : '') + '><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg></button>' +
+      '<button class="gbtn" data-down="' + i + '" title="下移"' + (i === gs.length - 1 ? ' disabled' : '') + '><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></button>' +
+      '<button class="gbtn del" data-del="' + i + '" title="删除"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>' +
+    '</li>'
+  ).join('') || '<li style="padding:18px;text-align:center;color:var(--mute);font-size:12.5px;border:1px dashed var(--line);border-radius:12px">（空，添加游戏后才会挂掉宝）</li>';
+}
+
+function collectGames(){
+  return [...document.querySelectorAll('input[data-g]')].map(e => e.value.trim()).filter(Boolean);
+}
+
+$('games').addEventListener('click', e => {
+  const t = e.target.closest('button');
+  if (!t) return;
+  const g = collectGames();
+  if (t.dataset.up !== undefined) {
+    const i = +t.dataset.up;
+    [g[i - 1], g[i]] = [g[i], g[i - 1]];
+    S.games = g; renderGames();
+  } else if (t.dataset.down !== undefined) {
+    const i = +t.dataset.down;
+    [g[i + 1], g[i]] = [g[i], g[i + 1]];
+    S.games = g; renderGames();
+  } else if (t.dataset.del !== undefined) {
+    S.games = g.filter((_, j) => j !== +t.dataset.del);
+    renderGames();
+  }
+});
+
+function addGame(){
+  const v = $('newGame').value.trim();
+  if (!v) return;
+  S.games = [...collectGames(), ...v.split(/\r?\n/).map(x => x.trim()).filter(Boolean)];
+  $('newGame').value = '';
+  renderGames();
+}
+
+async function saveGames(restart){
+  try {
+    const games = collectGames();
+    const d = await api('/api/games', {games, restart});
+    toast(d.msg);
+    await loadState();
+    if (restart && !d.ok) toast(d.msg, true);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function saveProxies(restart){
+  try {
+    const proxies = $('proxies').value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+    const d = await api('/api/proxies', {proxies, restart});
+    $('proxies').value = proxies.join('\n');
+    $('proxyCount').textContent = proxies.length + ' 条';
+    toast(d.msg);
+    await loadState();
+  } catch (e) { toast(e.message, true); }
+}
+
+/* ---------------- campaigns ---------------- */
+function setSkeleton(n){
+  $('campGrid').innerHTML = Array.from({length: n || 12}, () => '<div class="skel"></div>').join('');
+}
+
+function renderChips(){
+  const list = campData || [];
+  const now = Date.now();
+  const counts = {all: list.length, active: 0, soon: 0, ended: 0};
+  for (const c of list) {
+    const k = campaignState(c).key;
+    if (k === 'active' || k === 'soon') counts.active++;
+    if (k === 'soon') counts.soon++;
+    if (k === 'ended') counts.ended++;
+  }
+  $('nAll').textContent = counts.all;
+  $('nActive').textContent = counts.active;
+  $('nSoon').textContent = counts.soon;
+  $('nEnded').textContent = counts.ended;
+  $('tabDropCnt').textContent = campData ? campData.length : '–';
+}
+
+function updateCampMeta(){
+  const bits = [];
+  if (campFetchedAt) {
+    const d = new Date(campFetchedAt * 1000);
+    bits.push('更新于 ' + d.toLocaleTimeString('zh-CN', {hour12:false}));
+  }
+  if (campData && campData.length) bits.push(campData.length + ' 个活动');
+  $('campMeta').textContent = bits.join(' · ');
+}
+
+function visibleCampaigns(){
+  const q = search.trim().toLowerCase();
+  return (campData || []).filter(c => {
+    const st = campaignState(c).key;
+    if (filter === 'active' && !(st === 'active' || st === 'soon')) return false;
+    if (filter === 'soon' && st !== 'soon') return false;
+    if (filter === 'ended' && st !== 'ended') return false;
+    if (q && !((c.name || '') + ' ' + (c.game || '') + ' ' + (c.owner || '')).toLowerCase().includes(q)) return false;
+    return true;
+  });
+}
+
+function renderCampaigns(){
+  const grid = $('campGrid');
+  renderChips();
+  updateCampMeta();
+  if (campErr && !campData) {
+    grid.style.display = 'block';
+    grid.innerHTML = '<div class="empty">' + ICON.box + '<b>暂时拿不到掉宝活动</b><span>' + esc(campErr) + '</span><button class="btn" id="btnRetryCamp">重新拉取</button></div>';
+    const b = $('btnRetryCamp');
+    if (b) b.onclick = () => loadCampaigns(true);
+    return;
+  }
+  if (!campData) {
+    grid.style.display = 'grid';
+    setSkeleton(12);
+    return;
+  }
+  grid.style.display = 'grid';
+  const list = visibleCampaigns();
+  if (!list.length) {
+    grid.style.display = 'block';
+    grid.innerHTML = '<div class="empty">' + ICON.search + '<b>' + (campData.length ? '没有匹配的活动' : '当前没有掉宝活动') + '</b><span>' + (campData.length ? '换个关键词或筛选条件试试' : 'Twitch 暂时没有返回活动列表，稍后会自动刷新') + '</span></div>';
+    return;
+  }
+  grid.innerHTML = list.map((c, idx) => {
+    const st = campaignState(c);
+    const arts = hiBox(c.boxArt);
+    const initial = (c.game || c.name || '?').trim().charAt(0).toUpperCase();
+    let timeTxt = '';
+    if (st.key === 'ended') timeTxt = '已结束' + (c.endAt ? ' · ' + fmtDate(c.endAt) : '');
+    else if (st.upcoming) timeTxt = fmtDate(c.startAt) + ' 开始';
+    else timeTxt = '剩余 ' + fmtLeft(st.left);
+    return '<article class="camp ' + (st.key === 'ended' ? 'ended' : '') + '" data-id="' + esc(c.id) + '" style="animation-delay:' + Math.min(idx, 12) * 18 + 'ms">' +
+      '<div class="camp-art">' +
+        (arts ? '<img src="' + esc(arts) + '" alt="" loading="lazy" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'flex\'">' : '') +
+        '<div class="ph" style="display:' + (arts ? 'none' : 'flex') + '">' + esc(initial) + '</div>' +
+      '</div>' +
+      '<div class="camp-body">' +
+        '<div class="camp-game">' + esc(c.game || '未知游戏') + '</div>' +
+        '<h3 class="camp-title">' + esc(c.name || '(未命名活动)') + '</h3>' +
+        '<div class="camp-foot"><span class="badge b-' + st.key + '">' + st.label + '</span><span class="camp-time">' + esc(timeTxt) + '</span></div>' +
+      '</div></article>';
+  }).join('');
+}
+
+async function loadCampaigns(force){
+  try {
+    const r = await fetch('/api/campaigns' + (force ? '?force=1' : ''));
+    const d = await r.json();
+    if (d.ok === false) {
+      if (!campData) { campErr = d.msg || '拉取活动失败'; }
+      campLoading = false;
+      renderCampaigns();
+      setTimeout(() => loadCampaigns(false), 5000);
+      return;
+    }
+    campLoading = !!d.loading;
+    if (d.campaigns && d.campaigns.length) {
+      const changed = !campData || d.fetched_at !== campFetchedAt;
+      campData = d.campaigns;
+      campFetchedAt = d.fetched_at || 0;
+      campErr = d.warn || '';
+      if (changed) renderCampaigns();
+      if (!hashCampDone) {
+        hashCampDone = true;
+        if (location.hash.indexOf('#camp=') === 0) {
+          const cid = decodeURIComponent(location.hash.slice(6));
+          setTimeout(() => openCampaign(cid, true), 120);
+        }
+      }
+    } else if (d.loading) {
+      if (!campData) renderCampaigns();
+      setTimeout(() => loadCampaigns(false), 1200);
+    } else {
+      if (!campData) { campErr = d.warn || '活动列表为空'; renderCampaigns(); }
+    }
+  } catch (e) {
+    if (!campData) { campErr = e.message; renderCampaigns(); }
+    setTimeout(() => loadCampaigns(false), 5000);
+  }
+}
+
+$('campGrid').addEventListener('click', e => {
+  const card = e.target.closest('.camp');
+  if (card) openCampaign(card.dataset.id);
+});
+$('campChips').addEventListener('click', e => {
+  const ch = e.target.closest('.chip');
+  if (!ch) return;
+  filter = ch.dataset.f;
+  [...$('campChips').children].forEach(x => x.classList.toggle('active', x === ch));
+  renderCampaigns();
+});
+$('campSearch').addEventListener('input', e => { search = e.target.value; renderCampaigns(); });
+$('btnRefreshCamp').onclick = () => { if (!campData) { setSkeleton(12); } loadCampaigns(true); toast('正在刷新活动列表…'); };
+
+/* ---------------- modal ---------------- */
+function benefitHtml(dr){
+  const bs = dr.benefits || [];
+  let thumbs = '';
+  if (bs.length) {
+    thumbs = bs.slice(0, 3).map(b => b.image
+      ? '<img class="drop-thumb" src="' + esc(b.image) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">'
+      : '').join('');
+  }
+  if (!thumbs) thumbs = '<div class="drop-thumb ph">' + ICON.gift + '</div>';
+  const names = bs.map(b => b.name).filter(Boolean).join(' · ');
+  return '<div class="drop-thumbs">' + thumbs + '</div>' +
+    '<div class="drop-main"><div class="drop-name">' + esc(dr.name || '奖励') + '</div>' +
+    '<div class="drop-ben">' + esc(names || '游戏内奖励') + (dr.subs ? ' · 需订阅 ' + dr.subs : '') + '</div></div>' +
+    '<div class="drop-min">' + (dr.minutes ? '观看 ' + fmtMinutes(dr.minutes) : '—') + '</div>';
+}
+
+function openModalShell(c, loading){
+  const st = campaignState(c);
+  const art = hiBox(c.boxArt);
+  const bg = (c.imageURL || art || '');
+  const body = loading
+    ? '<div class="m-loading"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div>'
+    : '<div class="m-body"><div class="m-sec">活动奖励 <span class="n"></span></div><div id="mDrops"></div></div>';
+  $('modalContent').innerHTML =
+    '<div class="m-hero">' +
+      (bg ? '<img class="bg" src="' + esc(bg) + '" alt="">' : '') +
+      '<div class="shade"></div>' +
+      '<div class="m-hero-in">' +
+        (art ? '<img class="m-art" src="' + esc(art) + '" alt="" onerror="this.style.visibility=\'hidden\'">' : '') +
+        '<div style="min-width:0">' +
+          '<div class="m-game">' + esc(c.game || '') + '</div>' +
+          '<div class="m-title">' + esc(c.name || '') + '</div>' +
+          '<div class="m-meta"><span class="badge b-' + st.key + '">' + st.label + '</span>' +
+            '<span>' + esc(fmtDate(c.startAt)) + ' → ' + esc(fmtDate(c.endAt)) + '</span>' +
+            (c.owner ? '<span>· ' + esc(c.owner) + '</span>' : '') +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+    '</div>' + body;
+}
+
+function renderModalDetail(c, d){
+  const art = hiBox(c.boxArt);
+  const bg = d.imageURL || art || '';
+  const st = campaignState({...c, status: d.status || c.status, endAt: d.endAt || c.endAt, startAt: d.startAt || c.startAt});
+  let timeTxt = st.key === 'ended' ? '已结束' : (st.upcoming ? fmtDate(d.startAt) + ' 开始' : '剩余 ' + fmtLeft(st.left));
+  const drops = d.drops || [];
+  let sec = '';
+  if (drops.length) {
+    sec = drops.map(dr => '<div class="drop">' + benefitHtml(dr) + '</div>').join('');
+  } else {
+    sec = '<div class="empty" style="padding:26px"><b style="font-size:13.5px">该活动没有按时长掉落的奖励</b><span>可能是订阅奖励或特殊活动掉落</span></div>';
+  }
+  const desc = d.description ? '<div class="m-desc">' + esc(d.description) + '</div>' : '';
+  $('modalContent').innerHTML =
+    '<div class="m-hero">' +
+      (bg ? '<img class="bg" src="' + esc(bg) + '" alt="">' : '') +
+      '<div class="shade"></div>' +
+      '<div class="m-hero-in">' +
+        (art ? '<img class="m-art" src="' + esc(art) + '" alt="" onerror="this.style.visibility=\'hidden\'">' : '') +
+        '<div style="min-width:0">' +
+          '<div class="m-game">' + esc(d.game || c.game || '') + '</div>' +
+          '<div class="m-title">' + esc(d.name || c.name || '') + '</div>' +
+          '<div class="m-meta"><span class="badge b-' + st.key + '">' + st.label + '</span>' +
+            '<span>' + esc(fmtDate(d.startAt || c.startAt)) + ' → ' + esc(fmtDate(d.endAt || c.endAt)) + '</span>' +
+            '<span>· ' + esc(timeTxt) + '</span>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+    '</div>' +
+    '<div class="m-body">' + desc +
+      '<div class="m-sec">活动奖励 <span class="n">' + (drops.length ? drops.length + ' 个 · 按观看时长解锁' : '') + '</span></div>' +
+      sec +
+      '<div class="m-foot"><span class="m-note">数据来自当前 1-B 账号的 Twitch 掉宝面板</span>' +
+        (d.detailsURL ? '<a class="btn sm" href="' + esc(d.detailsURL) + '" target="_blank" rel="noopener">活动说明 ↗</a>' : '') +
+      '</div>' +
+    '</div>';
+}
+
+async function openCampaign(id, fromHash){
+  const c = (campData || []).find(x => x.id === id);
+  if (!c) return;
+  modalId = id; modalCamp = c;
+  if (!fromHash) { try { history.replaceState(null, '', '#camp=' + encodeURIComponent(id)); } catch (e) {} }
+  document.body.style.overflow = 'hidden';
+  $('modal').classList.add('open');
+  if (detailCache[id]) { renderModalDetail(c, detailCache[id]); return; }
+  openModalShell(c, true);
+  try {
+    const d = await api('/api/campaign/' + encodeURIComponent(id));
+    if (modalId !== id) return;
+    detailCache[id] = d;
+    renderModalDetail(c, d);
+  } catch (e) {
+    if (modalId !== id) return;
+    $('modalContent').innerHTML = '<div class="m-body"><div class="empty">' + ICON.box + '<b>详情加载失败</b><span>' + esc(e.message) + '</span><button class="btn" id="mRetry">重试</button></div></div>';
+    const b = $('mRetry');
+    if (b) b.onclick = () => { delete detailCache[id]; openCampaign(id); };
+  }
+}
+
+function closeModal(){
+  modalId = null; modalCamp = null;
+  $('modal').classList.remove('open');
+  document.body.style.overflow = '';
+  try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+}
+$('modalClose').onclick = closeModal;
+$('modal').addEventListener('click', e => { if (e.target === $('modal')) closeModal(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && modalId) closeModal(); });
+
+/* ---------------- log ---------------- */
+function renderLog(){
+  const showDebug = $('chkDebugLines').checked;
+  const arr = logLines.filter(l => showDebug || !l.includes('DEBUG'));
+  const shown = arr.slice(-120);
+  $('log').innerHTML = shown.map(l => {
+    let cls = 'l';
+    if (l.includes(' ERROR ')) cls += ' err';
+    else if (l.includes(' WARN ')) cls += ' warn';
+    else if (l.includes('DEBUG')) cls += ' dbg';
+    return '<span class="' + cls + '">' + esc(l) + '</span>';
+  }).join('\n');
+  const pre = $('log');
+  pre.scrollTop = pre.scrollHeight;
+}
+
+async function refreshLog(){
+  try {
+    const lines = await api('/api/log?lines=160');
+    logLines = Array.isArray(lines) ? lines : [String(lines)];
+    renderLog();
+  } catch (e) {}
+}
+$('btnLog').onclick = refreshLog;
+$('chkDebugLines').onchange = renderLog;
+
+/* ---------------- tabs ---------------- */
+function switchTab(name){
+  document.querySelectorAll('.tab').forEach(x => x.classList.toggle('active', x.dataset.tab === name));
+  ['drops', 'games', 'logs'].forEach(n => $('panel-' + n).classList.toggle('hidden', n !== name));
+  if (name === 'logs') refreshLog();
+}
+document.querySelectorAll('.tab').forEach(tb => { tb.onclick = () => switchTab(tb.dataset.tab); });
+
+/* ---------------- miner control ---------------- */
+async function act(a){
+  if (busy) return;
+  busy = true; renderStats();
+  try {
+    const d = await api('/api/miner', {action: a, debug: $('chkDebug').checked});
+    toast(d.msg);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    busy = false;
+    try { await loadState(); } catch (e) {}
+  }
+}
+$('btnStart').onclick = () => act('start');
+$('btnStop').onclick = () => act('stop');
+$('btnRestart').onclick = () => act('restart');
+$('btnAdd').onclick = addGame;
+$('newGame').addEventListener('keydown', e => { if (e.key === 'Enter') addGame(); });
+$('btnGamesOnly').onclick = () => saveGames(false);
+$('btnGamesRestart').onclick = () => saveGames(true);
+$('btnProxiesOnly').onclick = () => saveProxies(false);
+$('btnProxiesRestart').onclick = () => saveProxies(true);
+$('btnCfg').onclick = async () => {
+  try {
+    const d = await api('/api/config', {autostart: $('autostart').checked, discord_webhook_url: $('webhook').value.trim()});
+    toast(d.msg);
+    await loadState();
+  } catch (e) { toast(e.message, true); }
+};
+
+/* ---------------- boot ---------------- */
+async function boot(){
+  setSkeleton(12);
+  try {
+    await loadState();
+    const h0 = location.hash.replace(/^#/, '');
+    if (h0 === 'games' || h0 === 'logs') { switchTab(h0); hashTabDone = true; }
+  } catch (e) {
+    toast('连接本地服务失败: ' + e.message, true);
+  }
+  loadCampaigns(false);
+  refreshLog();
+
+  let tick = 0;
+  setInterval(async () => {
+    tick++;
+    if (document.hidden) return;
+    try { await loadState(); } catch (e) {}
+    const onLogs = !$('panel-logs').classList.contains('hidden');
+    if (onLogs) refreshLog();
+    if (tick % 6 === 0) loadCampaigns(false);
+  }, 15000);
+}
+boot();
+</script>
+</body></html>"""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -317,6 +1313,12 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/log":
             n = int((parse_qs(u.query).get("lines") or ["40"])[0])
             return self._send(200, tail_log(max(5, min(n, 200))))
+        if u.path == "/api/campaigns":
+            force = (parse_qs(u.query).get("force") or ["0"])[0] in ("1", "true")
+            return self._send(200, campaigns_payload(force))
+        m = re.match(r"^/api/campaign/([A-Za-z0-9\-]{1,64})$", u.path)
+        if m:
+            return self._send(200, detail_payload(m.group(1)))
         return self._send(404, {"ok": False, "msg": "not found"})
 
     def do_POST(self):
@@ -382,6 +1384,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8765)
     a = ap.parse_args()
+    ensure_refresher()
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     print("DropSentry UI: http://127.0.0.1:%d" % a.port, flush=True)
     try:
