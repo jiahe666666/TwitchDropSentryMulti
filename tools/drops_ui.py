@@ -42,6 +42,7 @@ BRIDGE_OUT = pathlib.Path(__file__).resolve().parent / "ksd_gql_bridge.log"
 BRIDGE_ADDR = "127.0.0.1:18765"
 BRIDGE_URL = "http://" + BRIDGE_ADDR + "/gql"
 CACHE_FILE = pathlib.Path(__file__).resolve().parent / "drops_cache.json"
+CODES_FILE = APP / "rewards_codes.jsonl"
 RESERVED = {"config.json", "cache.json", "cash.json", "integrity.json"}
 
 DASH_HASH = "69750554e0a81492f2d343558f84bdf3e324767650a2dbb6e79a3c629b4548cf"
@@ -220,7 +221,117 @@ def snapshot():
             "integrity_signed": len(integ) if isinstance(integ, dict) else 0,
             "failed_marked": len(failed) if isinstance(failed, dict) else 0,
             "bridge_ok": bridge_ok(),
+            "codes_count": codes_count(),
         },
+    }
+
+
+def _load_code_rows():
+    rows = []
+    if not CODES_FILE.exists():
+        return rows
+    try:
+        for line in CODES_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+                if isinstance(d, dict):
+                    rows.append(d)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return rows
+
+
+def codes_count():
+    try:
+        if not CODES_FILE.exists():
+            return 0
+        return sum(1 for x in CODES_FILE.read_text(encoding="utf-8", errors="replace").splitlines() if x.strip())
+    except Exception:
+        return 0
+
+
+def rewards_payload():
+    """已刷到的兑换码汇总 + Minecraft 活动清单 + 最近刷取动态（纯本地读取，不查 GQL）。"""
+    rows = _load_code_rows()
+    items = []
+    for d in rows:
+        items.append({
+            "at": d.get("at") or "",
+            "account": d.get("account") or "",
+            "user_id": str(d.get("user_id") or ""),
+            "campaign": d.get("campaign_name") or d.get("reward_group") or "",
+            "campaign_id": d.get("campaign_id") or "",
+            "reward": d.get("reward_name") or d.get("reward_group") or "",
+            "code": d.get("code_clean") or d.get("code") or "",
+            "expires_at": d.get("expires_at") or "",
+        })
+    items.sort(key=lambda x: x["at"], reverse=True)
+    by_campaign = {}
+    by_reward = {}
+    accounts = set()
+    for it in items:
+        accounts.add(it["account"])
+        camp = it["campaign"] or "未知活动"
+        rw = it["reward"] or "未知奖励"
+        by_campaign[camp] = by_campaign.get(camp, 0) + 1
+        by_reward[rw] = by_reward.get(rw, 0) + 1
+
+    mcs = []
+    try:
+        cache = read_json(CACHE_FILE, {}) or {}
+        for r in (cache.get("rewards") or []):
+            if (r.get("game") or "").strip().lower() != "minecraft":
+                continue
+            name = r.get("name") or ""
+            rw_names = []
+            for g in (r.get("groups") or []):
+                for x in (g.get("rewards") or []):
+                    nm = x.get("name") or ""
+                    if nm and nm not in rw_names:
+                        rw_names.append(nm)
+            cnt = sum(1 for it in items
+                      if it["campaign"] == name or (r.get("id") and it["campaign_id"] == r.get("id")) or it["reward"] in rw_names)
+            mcs.append({
+                "id": r.get("id") or "",
+                "name": name,
+                "game": r.get("game") or "Minecraft",
+                "minutes": int((r.get("unlock") or {}).get("minutes") or 0),
+                "rewards": rw_names,
+                "codes": cnt,
+            })
+    except Exception:
+        pass
+
+    events = []
+    try:
+        if APP_LOG.exists():
+            raw = APP_LOG.read_bytes()[-300000:].decode("utf-8", errors="replace")
+            keys = ("新版奖励活动观看目标", "已满足当前轮次", "已下播", "奖励组「", "写入 ", "新版奖励活动：可观看")
+            for line in raw.splitlines():
+                if "DEBUG" in line or not any(k in line for k in keys):
+                    continue
+                ts = line[11:19] if len(line) > 19 and line[4] == "-" else ""
+                msg = line.split("twitchdrops_miner: ", 1)[-1] if "twitchdrops_miner: " in line else line
+                events.append({"time": ts, "text": msg[:240]})
+            events = events[-50:]
+    except Exception as e:
+        events = [{"time": "", "text": "读取日志失败: %s" % e}]
+
+    return {
+        "ok": True,
+        "total": len(items),
+        "accounts": len(accounts),
+        "by_campaign": by_campaign,
+        "by_reward": by_reward,
+        "campaign_list": mcs,
+        "codes": items[:800],
+        "events": events,
+        "updated_at": time.time(),
     }
 
 
@@ -791,6 +902,23 @@ input[type=text]::placeholder,textarea::placeholder{color:var(--mute)}
 .toast.err{border-color:rgba(251,113,133,.5);color:#fecdd3}
 
 @media (max-width:1060px){.stats{grid-template-columns:repeat(3,minmax(0,1fr))}.cols{grid-template-columns:1fr}}
+.rw-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
+.rw-card{padding:14px 16px}
+.rw-camp{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:11px;margin-bottom:8px;background:rgba(255,255,255,.02)}
+.rw-camp .nm{font-size:13px;font-weight:650}
+.rw-camp .sub{font-size:11.5px;color:var(--dim);margin-top:2px}
+.rw-count{font-size:12px;font-weight:700;color:#86efac;white-space:nowrap}
+.rw-count.zero{color:var(--mute)}
+.ev-list{max-height:330px;overflow:auto;display:flex;flex-direction:column;gap:6px;padding:2px}
+.ev{display:flex;gap:8px;font-size:12px;color:var(--dim);line-height:1.45}
+.ev b{color:var(--mute);font-weight:500;font-variant-numeric:tabular-nums;flex:none}
+.code-wrap{overflow:auto;max-height:480px}
+.code-table{width:100%;border-collapse:collapse;font-size:12.5px}
+.code-table th{text-align:left;color:var(--mute);font-weight:600;font-size:11.5px;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap;position:sticky;top:0;background:#0f1320;z-index:1}
+.code-table td{padding:7px 10px;border-bottom:1px solid rgba(255,255,255,.05);vertical-align:middle}
+.code-table tr:hover td{background:rgba(255,255,255,.025)}
+.code-str{font-family:ui-monospace,Consolas,monospace;font-weight:700;color:#bbf7d0;letter-spacing:.3px;white-space:nowrap}
+@media (max-width:760px){.code-table th:nth-child(4),.code-table td:nth-child(4){display:none}}
 @media (max-width:640px){
  .topbar{padding:11px 14px}.wrap{padding:16px 14px 50px}
  .stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
@@ -821,6 +949,7 @@ input[type=text]::placeholder,textarea::placeholder{color:var(--mute)}
 
   <nav class="tabs">
     <button class="tab active" data-tab="drops"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 12 20 22 4 22 4 12"/><rect x="2" y="7" width="20" height="5"/><line x1="12" y1="22" x2="12" y2="7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg>掉宝活动<span class="cnt" id="tabDropCnt">–</span></button>
+    <button class="tab" data-tab="rewards"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13"/><path d="M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7"/><path d="M7.5 8a2.5 2.5 0 0 1 0-5C11 3 12 8 12 8s1-5 4.5-5a2.5 2.5 0 0 1 0 5"/></svg>兑换码<span class="cnt" id="tabRewardCnt">–</span></button>
     <button class="tab" data-tab="games"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="12" x2="10" y2="12"/><line x1="8" y1="10" x2="8" y2="14"/><circle cx="15" cy="13" r="1"/><circle cx="18" cy="11" r="1"/><path d="M17.3 5H6.7a4 4 0 0 0-4 3.6L2 14a4 4 0 0 0 4 4h.5l1.5-2h8l1.5 2h.5a4 4 0 0 0 4-4l-.7-5.4A4 4 0 0 0 17.3 5z"/></svg>挂机设置</button>
     <button class="tab" data-tab="logs"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>日志与设置</button>
   </nav>
@@ -875,6 +1004,25 @@ input[type=text]::placeholder,textarea::placeholder{color:var(--mute)}
       <pre class="terminal" id="log"></pre>
     </div>
   </section>
+
+  <section class="panel hidden" id="panel-rewards">
+    <div class="rw-grid" id="rwSummary"></div>
+    <div class="cols" style="margin-top:14px">
+      <div class="card">
+        <div class="card-head"><div><div class="card-title">刷取活动</div><div class="card-sub">Minecraft 奖励活动与已获兑换码数量</div></div><span class="count-badge" id="rwCampCount">0 个</span></div>
+        <div id="rwCamps"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><div class="card-title">刷取动态</div><div class="card-sub">最近选台 / 达标 / 领取记录</div></div><button class="btn sm" id="btnRewards">刷新</button></div>
+        <div class="ev-list" id="rwEvents"></div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <div class="card-head"><div><div class="card-title">已获取兑换码</div><div class="card-sub">来自 rewards_codes.jsonl · 每个码与对应账号绑定</div></div>
+      <div class="row"><span class="count-badge" id="rwCodesCount">0 条</span><button class="btn sm" id="btnCopyAllCodes">复制全部兑换码</button></div></div>
+      <div class="code-wrap" id="rwCodes"></div>
+    </div>
+  </section>
 </main>
 
 <div class="modal" id="modal"><div class="modal-card"><button class="modal-x" id="modalClose" aria-label="关闭">×</button><div id="modalContent"></div></div></div>
@@ -887,6 +1035,7 @@ const hiBox = u => (u || '').replace('-120x160.jpg', '-285x380.jpg');
 
 let S = null;
 let editorReady = false;
+let rewardsData = null;
 let campData = null;
 let rewardData = [];
 let kindFilter = 'all';
@@ -987,6 +1136,7 @@ function renderStats(){
     ['活跃账号', (s.active_accounts || 0).toLocaleString(), '', ICON.users],
     ['已签 integrity', (s.integrity_signed || 0).toLocaleString(), '', ICON.shield],
     ['失败标记', (s.failed_marked || 0).toLocaleString(), '', ICON.alert],
+    ['已刷兑换码', (s.codes_count || 0).toLocaleString(), '', ICON.gift],
     ['游戏数', (S.games || []).length, '', ICON.game],
     ['代理数', (S.proxies || []).length, '', ICON.globe]
   ];
@@ -1482,11 +1632,88 @@ async function refreshLog(){
 $('btnLog').onclick = refreshLog;
 $('chkDebugLines').onchange = renderLog;
 
+/* ---------------- rewards / codes ---------------- */
+function fallbackCopy(txt, done){
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta); done();
+  } catch (e) { toast('复制失败，请手动选择', true); }
+}
+function copyText(txt){
+  txt = String(txt || '');
+  const done = () => toast('已复制：' + txt);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(done).catch(() => fallbackCopy(txt, done));
+  } else fallbackCopy(txt, done);
+}
+function fmtCodeDate(s){
+  if (!s) return '—';
+  try { return new Date(s).toLocaleString('zh-CN', {hour12:false}); } catch (e) { return s; }
+}
+async function refreshRewards(){
+  try {
+    const d = await api('/api/rewards');
+    rewardsData = d;
+    renderRewards();
+  } catch (e) {
+    if (!rewardsData) $('rwSummary').innerHTML = '<div class="card rw-card">加载失败：' + esc(e.message) + '</div>';
+  }
+}
+function renderRewards(){
+  const d = rewardsData; if (!d) return;
+  const n = d.total || 0;
+  $('tabRewardCnt').textContent = n;
+  const cards = [
+    ['已刷兑换码', n + ' 条'],
+    ['覆盖账号', (d.accounts || 0) + ' 个'],
+    ['奖励种类', Object.keys(d.by_reward || {}).length + ' 种'],
+    ['活动种类', Object.keys(d.by_campaign || {}).length + ' 个'],
+  ];
+  $('rwSummary').innerHTML = cards.map(([k, v]) =>
+    '<div class="card rw-card"><div style="font-size:12px;color:var(--mute);margin-bottom:6px">' + k + '</div><div style="font-size:24px;font-weight:800">' + esc(v) + '</div></div>'
+  ).join('');
+  const camps = d.campaign_list || [];
+  $('rwCampCount').textContent = camps.length + ' 个';
+  $('rwCamps').innerHTML = camps.length ? camps.map(c =>
+    '<div class="rw-camp"><div style="min-width:0"><div class="nm">' + esc(c.name) + '</div>' +
+    '<div class="sub">' + esc((c.rewards || []).join(' / ') || '奖励') + (c.minutes ? ' · 观看 ' + c.minutes + ' 分钟' : '') + '</div></div>' +
+    '<div class="rw-count' + (c.codes ? '' : ' zero') + '">' + (c.codes ? '已刷到 ' + c.codes + ' 个码' : '待刷') + '</div></div>'
+  ).join('') : '<div class="empty" style="padding:20px">暂无 Minecraft 活动数据（等待活动列表刷新）</div>';
+  const evs = (d.events || []).slice().reverse();
+  $('rwEvents').innerHTML = evs.length ? evs.map(e =>
+    '<div class="ev"><b>' + esc(e.time || '') + '</b><span>' + esc(e.text || '') + '</span></div>'
+  ).join('') : '<div class="empty" style="padding:20px">暂无刷取记录</div>';
+  const codes = d.codes || [];
+  $('rwCodesCount').textContent = n + ' 条';
+  if (!codes.length) {
+    $('rwCodes').innerHTML = '<div class="empty" style="padding:24px">还没有收集到兑换码</div>';
+    return;
+  }
+  $('rwCodes').innerHTML = '<table class="code-table"><thead><tr><th>账号</th><th>奖励</th><th>兑换码</th><th>过期时间</th><th></th></tr></thead><tbody>' +
+    codes.map(c =>
+      '<tr><td>' + esc(c.account || '') + '</td><td>' + esc(c.reward || c.campaign || '') + '</td>' +
+      '<td><span class="code-str">' + esc(c.code || '') + '</span></td><td>' + esc(fmtCodeDate(c.expires_at)) + '</td>' +
+      '<td><button class="btn sm" data-copy="' + esc(c.code || '') + '">复制</button></td></tr>'
+    ).join('') + '</tbody></table>';
+}
+$('rwCodes').addEventListener('click', e => {
+  const b = e.target.closest('[data-copy]');
+  if (b) copyText(b.dataset.copy);
+});
+$('btnCopyAllCodes').onclick = () => {
+  const codes = ((rewardsData && rewardsData.codes) || []).map(c => c.code).filter(Boolean);
+  if (!codes.length) { toast('还没有兑换码', true); return; }
+  copyText(codes.join('\n'));
+};
+$('btnRewards').onclick = () => { refreshRewards(); toast('已刷新刷取/兑换码数据'); };
+
 /* ---------------- tabs ---------------- */
 function switchTab(name){
   document.querySelectorAll('.tab').forEach(x => x.classList.toggle('active', x.dataset.tab === name));
-  ['drops', 'games', 'logs'].forEach(n => $('panel-' + n).classList.toggle('hidden', n !== name));
+  ['drops', 'rewards', 'games', 'logs'].forEach(n => $('panel-' + n).classList.toggle('hidden', n !== name));
   if (name === 'logs') refreshLog();
+  if (name === 'rewards') refreshRewards();
 }
 document.querySelectorAll('.tab').forEach(tb => { tb.onclick = () => switchTab(tb.dataset.tab); });
 
@@ -1527,11 +1754,12 @@ async function boot(){
   try {
     await loadState();
     const h0 = location.hash.replace(/^#/, '');
-    if (h0 === 'games' || h0 === 'logs') { switchTab(h0); hashTabDone = true; }
+    if (h0 === 'games' || h0 === 'logs' || h0 === 'rewards') { switchTab(h0); hashTabDone = true; }
   } catch (e) {
     toast('连接本地服务失败: ' + e.message, true);
   }
   loadCampaigns(false);
+  refreshRewards();
   refreshLog();
 
   let tick = 0;
@@ -1541,6 +1769,7 @@ async function boot(){
     try { await loadState(); } catch (e) {}
     const onLogs = !$('panel-logs').classList.contains('hidden');
     if (onLogs) refreshLog();
+    if (tick % 2 === 0) refreshRewards();
     if (tick % 6 === 0) loadCampaigns(false);
   }, 15000);
 }
@@ -1574,6 +1803,8 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/campaigns":
             force = (parse_qs(u.query).get("force") or ["0"])[0] in ("1", "true")
             return self._send(200, campaigns_payload(force))
+        if u.path == "/api/rewards":
+            return self._send(200, rewards_payload())
         m = re.match(r"^/api/campaign/([A-Za-z0-9\-]{1,64})$", u.path)
         if m:
             return self._send(200, detail_payload(m.group(1)))
