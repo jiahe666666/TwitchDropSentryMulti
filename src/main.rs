@@ -252,6 +252,13 @@ async fn main () -> Result<(), Box<dyn Error>> {
             }
         }
     }
+    // 单机活跃账号上限：每个账号都要周期 GQL 轮询，几百个账号会把桥接器/代理打爆；
+    // 默认只激活最新的 64 个有效账号（可用 MAX_ACTIVE_ACCOUNTS 调整）。
+    let max_active: usize = std::env::var("MAX_ACTIVE_ACCOUNTS").ok().and_then(|s| s.parse().ok()).unwrap_or(64);
+    if loaded_clients.len() > max_active {
+        info!("有效账号 {} 个，按上限只激活前 {} 个（MAX_ACTIVE_ACCOUNTS）", loaded_clients.len(), max_active);
+        loaded_clients.truncate(max_active);
+    }
     info!("账号校验完成：成功加载 {} 个有效账号", loaded_clients.len());
 
     let global_state = Arc::new(AppState::default());
@@ -723,6 +730,7 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
 
             let mut last_message = String::new();
             let mut last_drop_id = String::new();
+            let mut last_channel_login = String::new();
 
             loop {
                 let watching = {
@@ -740,6 +748,13 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
                         continue;
                     }
                 };
+
+                // 切频道时各账号错开 0~5 秒再查进度，避免同一瞬间几十个请求同时打到桥接器
+                if watching.channel_login != last_channel_login {
+                    last_channel_login = watching.channel_login.clone();
+                    let d = { let mut r = rand::rng(); r.random_range(0..5000u64) };
+                    sleep(Duration::from_millis(d)).await;
+                }
 
                 let drop_progress = match client.get_current_drop_progress_on_channel(&watching.channel_login).await {
                     Ok(progress) => progress,
