@@ -41,7 +41,7 @@ var (
 func newClient() (tls_client.HttpClient, error) {
 	opts := []tls_client.HttpClientOption{
 		tls_client.WithClientProfile(profiles.Firefox_147),
-		tls_client.WithTimeoutSeconds(25),
+		tls_client.WithTimeoutSeconds(60),
 		tls_client.WithRandomTLSExtensionOrder(),
 	}
 	if proxyURL != "" {
@@ -101,8 +101,6 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 			req.Header.Add(k, v)
 		}
 	}
-	req.Header.Set("Accept-Encoding", "identity")
-
 	resp, err := ci.Do(req)
 	if err != nil {
 		nErr.Add(1)
@@ -119,7 +117,13 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 			w.Header().Add(k, v)
 		}
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body, rerr := io.ReadAll(resp.Body)
+	if rerr != nil {
+		nErr.Add(1)
+		fmt.Fprintf(os.Stderr, "[bridge] read body err: %v\n", rerr)
+		http.Error(w, "upstream read: "+rerr.Error(), 502)
+		return
+	}
 	if debugLog {
 		auth := r.Header.Get("Authorization")
 		if len(auth) > 16 {

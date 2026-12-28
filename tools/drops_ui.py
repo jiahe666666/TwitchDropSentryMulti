@@ -13,6 +13,7 @@ drops_ui.py - 本地浏览器 UI，控制 DropSentry 挂哪些掉宝游戏 / 代
 """
 import argparse
 import ctypes
+import datetime
 import json
 import os
 import pathlib
@@ -43,10 +44,11 @@ BRIDGE_URL = "http://" + BRIDGE_ADDR + "/gql"
 CACHE_FILE = pathlib.Path(__file__).resolve().parent / "drops_cache.json"
 RESERVED = {"config.json", "cache.json", "cash.json", "integrity.json"}
 
-DASH_HASH = "5a4da2ab3d5b47c9f9ce864e727b2cb346af1e3ea8b897fe8f704a97ff017619"
+DASH_HASH = "69750554e0a81492f2d343558f84bdf3e324767650a2dbb6e79a3c629b4548cf"
 DETAIL_HASH = "039277bf98f3130929262cc7c6efd9c141ca3749cb6dca442fc8ead9a53f77c1"
 CAMPAIGN_TTL = 90
 DETAIL_TTL = 600
+CACHE_VER = 2
 
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -260,7 +262,7 @@ def _pick_accounts(limit=6, need_uid=False):
     return out
 
 
-def _gql(account, entry, op, sha, variables, timeout=15):
+def _gql(account, entry, op, sha, variables, timeout=30):
     headers = {
         "Accept": "application/json",
         "Accept-Language": "en-US",
@@ -289,6 +291,71 @@ def _gql(account, entry, op, sha, variables, timeout=15):
         return json.loads(r.read().decode("utf-8"))
 
 
+def _iso_now_after(s):
+    try:
+        return datetime.datetime.now(datetime.timezone.utc) > datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except Exception:
+        return False
+
+
+def _reward_item(x):
+    """把新版掉宝页的 rewardCampaignsAvailableToUser 规整成前端卡片结构。"""
+    g = x.get("game") or {}
+    img = (x.get("image") or {}).get("image1xURL") or ""
+    start = x.get("startsAt") or ""
+    end = x.get("endsAt") or ""
+    status = "EXPIRED" if (end and _iso_now_after(end)) else "ACTIVE"
+    ur = x.get("unlockRequirements") or {}
+
+    def _rw(r):
+        return {
+            "name": r.get("name") or "",
+            "image": ((r.get("thumbnailImage") or {}).get("image1xURL")
+                      or (r.get("bannerImage") or {}).get("image1xURL") or ""),
+            "url": r.get("redemptionURL") or "",
+        }
+
+    groups = []
+    for grp in x.get("rewardGroups") or []:
+        gu = grp.get("unlockRequirements") or {}
+        rw = [_rw(r) for r in (grp.get("rewards") or [])]
+        if rw:
+            groups.append({
+                "minutes": int(gu.get("minuteWatchedGoal") or 0),
+                "subs": int(gu.get("subsGoal") or 0),
+                "rewards": rw,
+            })
+    if not groups:
+        rw = [_rw(r) for r in (x.get("rewards") or [])]
+        if rw:
+            groups.append({
+                "minutes": int(ur.get("minuteWatchedGoal") or 0),
+                "subs": int(ur.get("subsGoal") or 0),
+                "rewards": rw,
+            })
+    return {
+        "kind": "reward",
+        "id": x.get("id") or "",
+        "name": x.get("name") or "",
+        "game": g.get("displayName") or "",
+        "gameId": g.get("id") or "",
+        "boxArt": g.get("boxArtURL") or "",
+        "imageURL": img,
+        "status": status,
+        "startAt": start,
+        "endAt": end,
+        "detailsURL": x.get("aboutURL") or "",
+        "externalURL": x.get("externalURL") or "",
+        "owner": x.get("brand") or "",
+        "isSitewide": bool(x.get("isSitewide")),
+        "summary": x.get("summary") or "",
+        "instructions": x.get("instructions") or "",
+        "unlock": {"minutes": int(ur.get("minuteWatchedGoal") or 0),
+                   "subs": int(ur.get("subsGoal") or 0)},
+        "groups": groups,
+    }
+
+
 def fetch_campaigns():
     accounts = _pick_accounts(limit=6)
     if not accounts:
@@ -308,6 +375,7 @@ def fetch_campaigns():
             for c in camps:
                 g = c.get("game") or {}
                 items.append({
+                    "kind": "drop",
                     "id": c.get("id") or "",
                     "name": c.get("name") or "",
                     "game": g.get("displayName") or "",
@@ -323,14 +391,35 @@ def fetch_campaigns():
             active = sorted([x for x in items if x["status"] == "ACTIVE"], key=lambda x: x["endAt"])
             ended = sorted([x for x in items if x["status"] != "ACTIVE"], key=lambda x: x["endAt"], reverse=True)
             ordered = active + ended
-            return {
+            # 新版「所有活动」里的奖励活动 / 合集（订阅奖励、宝可梦合集、Minecraft 冰雪活动等）
+            rewards = []
+            warn = ""
+            try:
+                j2 = _gql(a, e, "ViewerDropsDashboard", DASH_HASH, {"fetchRewardCampaigns": True})
+                d2 = j2.get("data") or {}
+                rewards = [_reward_item(x) for x in (d2.get("rewardCampaignsAvailableToUser") or []) if x.get("id")]
+                if not rewards:
+                    warn = "奖励活动列表为空 " + str(j2.get("errors"))[:100]
+            except Exception as ex:
+                warn = "奖励活动拉取失败: %s: %s" % (type(ex).__name__, str(ex)[:100])
+            ra = sorted([x for x in rewards if x["status"] == "ACTIVE"], key=lambda x: x["endAt"])
+            re_ = sorted([x for x in rewards if x["status"] != "ACTIVE"], key=lambda x: x["endAt"], reverse=True)
+            rewards = ra + re_
+            res = {
                 "ok": True,
+                "ver": CACHE_VER,
                 "account": a.get("login") or "",
                 "fetched_at": time.time(),
-                "count": len(ordered),
-                "active": len(active),
+                "count": len(ordered) + len(rewards),
+                "drop_count": len(ordered),
+                "reward_count": len(rewards),
+                "active": len(active) + len(ra),
                 "campaigns": ordered,
+                "rewards": rewards,
             }
+            if warn:
+                res["warn"] = warn
+            return res
         except Exception as ex:
             last = "%s: %s" % (type(ex).__name__, str(ex)[:120])
             continue
@@ -392,7 +481,7 @@ def fetch_campaign_detail(cid):
 
 def _camp_refresher():
     cached = read_json(CACHE_FILE, None)
-    if isinstance(cached, dict) and cached.get("ok") and cached.get("campaigns"):
+    if isinstance(cached, dict) and cached.get("ok") and cached.get("campaigns") and cached.get("ver") == CACHE_VER:
         with _camp_lock:
             _camp_state["data"] = cached
     while True:
@@ -435,16 +524,19 @@ def campaigns_payload(force=False):
         err = _camp_state["err"]
         loading = _camp_state["loading"]
     if data:
-        out = {k: data.get(k) for k in ("campaigns", "count", "active", "account", "fetched_at")}
+        out = {k: data.get(k) for k in ("campaigns", "rewards", "count", "drop_count", "reward_count",
+                                        "active", "account", "fetched_at")}
+        out["rewards"] = out.get("rewards") or []
+        out["drop_count"] = out.get("drop_count") or len(out.get("campaigns") or [])
         out["ok"] = True
         out["loading"] = loading
         out["stale"] = (time.time() - float(data.get("fetched_at") or 0)) > CAMPAIGN_TTL * 3
-        if err:
-            out["warn"] = err
+        if err or data.get("warn"):
+            out["warn"] = err or data.get("warn")
         return out
     if err:
         return {"ok": False, "loading": loading, "msg": err}
-    return {"ok": True, "loading": True, "campaigns": [], "count": 0, "fetched_at": 0}
+    return {"ok": True, "loading": True, "campaigns": [], "rewards": [], "count": 0, "fetched_at": 0}
 
 
 def detail_payload(cid):
@@ -546,6 +638,25 @@ body::after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;bac
 @keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
 
 .toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:15px}
+.subtabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
+.subtab{display:inline-flex;align-items:center;gap:7px;height:32px;padding:0 13px;border-radius:10px;border:1px solid var(--line);background:rgba(255,255,255,.03);color:var(--dim);font:600 12.5px inherit;cursor:pointer;transition:.16s;white-space:nowrap}
+.subtab:hover{color:var(--txt);border-color:var(--line2)}
+.subtab.active{background:rgba(139,125,255,.16);border-color:rgba(139,125,255,.55);color:#e4e0ff}
+.subtab .n{font-size:11px;color:var(--dim);font-weight:500;background:rgba(255,255,255,.07);padding:1px 7px;border-radius:999px}
+.subtab.active .n{background:rgba(139,125,255,.28);color:#fff}
+.subtab.reward.active{background:rgba(232,121,249,.14);border-color:rgba(232,121,249,.5);color:#f5d0fe}
+.subtab.reward.active .n{background:rgba(232,121,249,.28)}
+.sec{margin-bottom:22px}
+.sec:last-child{margin-bottom:0}
+.sec-head{display:flex;align-items:center;gap:9px;margin:2px 0 11px;font-size:13.5px;font-weight:700;letter-spacing:.2px}
+.sec-head .n{font-size:12px;color:var(--dim);font-weight:500}
+.sec-head .sub{font-size:11.5px;color:var(--mute);font-weight:500}
+.sec-head::after{content:"";flex:1;height:1px;background:var(--line);margin-left:4px}
+.sec-head .dot-mark{width:7px;height:7px;border-radius:50%;background:var(--acc);flex:none;box-shadow:0 0 8px rgba(139,125,255,.7)}
+.sec-head.reward .dot-mark{background:#e879f9;box-shadow:0 0 8px rgba(232,121,249,.7)}
+.ktag{font-size:10px;font-weight:700;color:#f0abfc;background:rgba(232,121,249,.12);border:1px solid rgba(232,121,249,.3);padding:0 5px;border-radius:5px;margin-left:5px;vertical-align:1px;letter-spacing:.2px}
+.camp.reward{border-color:rgba(232,121,249,.16)}
+.camp.reward:hover{border-color:rgba(232,121,249,.55)}
 .search{position:relative;flex:1;min-width:220px;max-width:380px}
 .search input{width:100%;height:38px;border-radius:11px;border:1px solid var(--line);background:rgba(255,255,255,.05);padding:0 12px 0 36px;color:var(--txt);font:inherit;outline:none;transition:.18s}
 .search input::placeholder{color:var(--mute)}
@@ -571,6 +682,7 @@ body::after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;bac
 .camp-body{flex:1;min-width:0;display:flex;flex-direction:column}
 .camp-game{font-size:11.5px;font-weight:600;color:#a5b4fc;letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .camp-title{font-size:14px;font-weight:650;margin:3px 0 0;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:38px}
+.camp-req{font-size:11px;color:#d8b4fe;margin:2px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .camp-foot{margin-top:auto;display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:6px}
 .badge{font-size:11px;padding:2px 8px;border-radius:999px;font-weight:600;white-space:nowrap;border:1px solid transparent}
 .b-active{background:rgba(52,211,153,.13);color:#5eead4;border-color:rgba(52,211,153,.28)}
@@ -703,6 +815,11 @@ input[type=text]::placeholder,textarea::placeholder{color:var(--mute)}
   </nav>
 
   <section class="panel" id="panel-drops">
+    <div class="subtabs" id="kindTabs">
+      <button class="subtab active" data-k="all">全部活动<span class="n" id="kAll">0</span></button>
+      <button class="subtab" data-k="drop">时长掉宝<span class="n" id="kDrop">0</span></button>
+      <button class="subtab reward" data-k="reward">奖励活动<span class="n" id="kReward">0</span></button>
+    </div>
     <div class="toolbar">
       <div class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.6" y2="16.6"/></svg><input type="text" id="campSearch" placeholder="搜索游戏或活动名…"></div>
       <div class="chips" id="campChips">
@@ -713,7 +830,7 @@ input[type=text]::placeholder,textarea::placeholder{color:var(--mute)}
       </div>
       <div class="tool-right"><span class="meta" id="campMeta"></span><button class="btn sm" id="btnRefreshCamp">刷新</button></div>
     </div>
-    <div class="grid" id="campGrid"></div>
+    <div id="campWrap"></div>
   </section>
 
   <section class="panel hidden" id="panel-games">
@@ -760,6 +877,8 @@ const hiBox = u => (u || '').replace('-120x160.jpg', '-285x380.jpg');
 let S = null;
 let editorReady = false;
 let campData = null;
+let rewardData = [];
+let kindFilter = 'all';
 let campLoading = true;
 let campErr = '';
 let campFetchedAt = 0;
@@ -810,6 +929,9 @@ function campaignState(c){
   }
   if (start && start > now && c.status === 'ACTIVE') {
     return {key: 'active', label: '即将开始', left: 0, end: end, upcoming: true};
+  }
+  if (!end) {
+    return {key: 'active', label: '进行中', left: 0, end: 0};
   }
   return {key: 'ended', label: '已结束', left: 0, end: end};
 }
@@ -948,13 +1070,17 @@ async function saveProxies(restart){
 }
 
 /* ---------------- campaigns ---------------- */
+function allCampaigns(){
+  return [...(rewardData || []), ...(campData || [])];
+}
+function hasCampData(){ return campData !== null || (rewardData && rewardData.length > 0); }
+
 function setSkeleton(n){
-  $('campGrid').innerHTML = Array.from({length: n || 12}, () => '<div class="skel"></div>').join('');
+  $('campWrap').innerHTML = '<div class="grid">' + Array.from({length: n || 12}, () => '<div class="skel"></div>').join('') + '</div>';
 }
 
 function renderChips(){
-  const list = campData || [];
-  const now = Date.now();
+  const list = allCampaigns();
   const counts = {all: list.length, active: 0, soon: 0, ended: 0};
   for (const c of list) {
     const k = campaignState(c).key;
@@ -966,7 +1092,10 @@ function renderChips(){
   $('nActive').textContent = counts.active;
   $('nSoon').textContent = counts.soon;
   $('nEnded').textContent = counts.ended;
-  $('tabDropCnt').textContent = campData ? campData.length : '–';
+  $('kAll').textContent = list.length;
+  $('kDrop').textContent = (campData || []).length;
+  $('kReward').textContent = (rewardData || []).length;
+  $('tabDropCnt').textContent = hasCampData() ? list.length : '–';
 }
 
 function updateCampMeta(){
@@ -975,64 +1104,89 @@ function updateCampMeta(){
     const d = new Date(campFetchedAt * 1000);
     bits.push('更新于 ' + d.toLocaleTimeString('zh-CN', {hour12:false}));
   }
-  if (campData && campData.length) bits.push(campData.length + ' 个活动');
+  if (hasCampData()) bits.push((campData || []).length + ' 时长 · ' + (rewardData || []).length + ' 奖励');
   $('campMeta').textContent = bits.join(' · ');
 }
 
-function visibleCampaigns(){
+function matchCampaign(c, q){
+  const st = campaignState(c).key;
+  if (filter === 'active' && !(st === 'active' || st === 'soon')) return false;
+  if (filter === 'soon' && st !== 'soon') return false;
+  if (filter === 'ended' && st !== 'ended') return false;
+  if (q && !((c.name || '') + ' ' + (c.game || '') + ' ' + (c.owner || '')).toLowerCase().includes(q)) return false;
+  return true;
+}
+
+function visibleOf(list){
   const q = search.trim().toLowerCase();
-  return (campData || []).filter(c => {
-    const st = campaignState(c).key;
-    if (filter === 'active' && !(st === 'active' || st === 'soon')) return false;
-    if (filter === 'soon' && st !== 'soon') return false;
-    if (filter === 'ended' && st !== 'ended') return false;
-    if (q && !((c.name || '') + ' ' + (c.game || '') + ' ' + (c.owner || '')).toLowerCase().includes(q)) return false;
-    return true;
-  });
+  return (list || []).filter(c => matchCampaign(c, q));
+}
+
+function rewardReqText(u){
+  if (!u) return '';
+  const parts = [];
+  if (u.minutes) parts.push('观看 ' + fmtMinutes(u.minutes));
+  if (u.subs) parts.push('订阅 ' + u.subs + ' 次');
+  return parts.join(' + ') || '达标解锁';
+}
+
+function campaignCard(c, idx){
+  const st = campaignState(c);
+  const isReward = c.kind === 'reward';
+  const arts = isReward ? (hiBox(c.boxArt) || c.imageURL || '') : hiBox(c.boxArt);
+  const initial = (c.game || c.name || '?').trim().charAt(0).toUpperCase();
+  let timeTxt = '';
+  if (st.key === 'ended') timeTxt = '已结束' + (c.endAt ? ' · ' + fmtDate(c.endAt) : '');
+  else if (st.upcoming) timeTxt = fmtDate(c.startAt) + ' 开始';
+  else if (st.left > 0) timeTxt = '剩余 ' + fmtLeft(st.left);
+  else timeTxt = '进行中';
+  const req = isReward ? rewardReqText(c.unlock) : '';
+  return '<article class="camp' + (isReward ? ' reward' : '') + (st.key === 'ended' ? ' ended' : '') + '" data-id="' + esc(c.id) + '" style="animation-delay:' + Math.min(idx, 12) * 18 + 'ms">' +
+    '<div class="camp-art">' +
+      (arts ? '<img src="' + esc(arts) + '" alt="" loading="lazy" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'flex\'">' : '') +
+      '<div class="ph" style="display:' + (arts ? 'none' : 'flex') + '">' + esc(initial) + '</div>' +
+    '</div>' +
+    '<div class="camp-body">' +
+      '<div class="camp-game">' + esc(c.game || (isReward ? '奖励合集' : '未知游戏')) + (isReward ? '<span class="ktag">奖励</span>' : '') + '</div>' +
+      '<h3 class="camp-title">' + esc(c.name || '(未命名活动)') + '</h3>' +
+      (req ? '<div class="camp-req">' + esc(req) + '</div>' : '') +
+      '<div class="camp-foot"><span class="badge b-' + st.key + '">' + st.label + '</span><span class="camp-time">' + esc(timeTxt) + '</span></div>' +
+    '</div></article>';
+}
+
+function sectionHtml(title, sub, list, isReward){
+  if (!list.length) return '';
+  return '<section class="sec">' +
+    '<div class="sec-head' + (isReward ? ' reward' : '') + '"><span class="dot-mark"></span>' + title +
+      '<span class="n">' + list.length + ' 个</span><span class="sub">' + sub + '</span></div>' +
+    '<div class="grid">' + list.map((c, i) => campaignCard(c, i)).join('') + '</div></section>';
 }
 
 function renderCampaigns(){
-  const grid = $('campGrid');
+  const wrap = $('campWrap');
   renderChips();
   updateCampMeta();
-  if (campErr && !campData) {
-    grid.style.display = 'block';
-    grid.innerHTML = '<div class="empty">' + ICON.box + '<b>暂时拿不到掉宝活动</b><span>' + esc(campErr) + '</span><button class="btn" id="btnRetryCamp">重新拉取</button></div>';
+  if (campErr && !hasCampData()) {
+    wrap.innerHTML = '<div class="empty">' + ICON.box + '<b>暂时拿不到掉宝活动</b><span>' + esc(campErr) + '</span><button class="btn" id="btnRetryCamp">重新拉取</button></div>';
     const b = $('btnRetryCamp');
     if (b) b.onclick = () => loadCampaigns(true);
     return;
   }
-  if (!campData) {
-    grid.style.display = 'grid';
+  if (!hasCampData()) {
     setSkeleton(12);
     return;
   }
-  grid.style.display = 'grid';
-  const list = visibleCampaigns();
-  if (!list.length) {
-    grid.style.display = 'block';
-    grid.innerHTML = '<div class="empty">' + ICON.search + '<b>' + (campData.length ? '没有匹配的活动' : '当前没有掉宝活动') + '</b><span>' + (campData.length ? '换个关键词或筛选条件试试' : 'Twitch 暂时没有返回活动列表，稍后会自动刷新') + '</span></div>';
+  const drops = (kindFilter === 'reward') ? [] : visibleOf(campData || []);
+  const rewards = (kindFilter === 'drop') ? [] : visibleOf(rewardData || []);
+  let html = '';
+  if (rewards.length) html += sectionHtml('奖励活动', '订阅 / 合集 / 限时奖励', rewards, true);
+  if (drops.length) html += sectionHtml('时长掉宝', '按观看时长解锁', drops, false);
+  if (!html) {
+    const total = allCampaigns().length;
+    wrap.innerHTML = '<div class="empty">' + ICON.search + '<b>' + (total ? '没有匹配的活动' : '当前没有掉宝活动') + '</b><span>' + (total ? '换个关键词、分类或筛选条件试试' : 'Twitch 暂时没有返回活动列表，稍后会自动刷新') + '</span></div>';
     return;
   }
-  grid.innerHTML = list.map((c, idx) => {
-    const st = campaignState(c);
-    const arts = hiBox(c.boxArt);
-    const initial = (c.game || c.name || '?').trim().charAt(0).toUpperCase();
-    let timeTxt = '';
-    if (st.key === 'ended') timeTxt = '已结束' + (c.endAt ? ' · ' + fmtDate(c.endAt) : '');
-    else if (st.upcoming) timeTxt = fmtDate(c.startAt) + ' 开始';
-    else timeTxt = '剩余 ' + fmtLeft(st.left);
-    return '<article class="camp ' + (st.key === 'ended' ? 'ended' : '') + '" data-id="' + esc(c.id) + '" style="animation-delay:' + Math.min(idx, 12) * 18 + 'ms">' +
-      '<div class="camp-art">' +
-        (arts ? '<img src="' + esc(arts) + '" alt="" loading="lazy" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'flex\'">' : '') +
-        '<div class="ph" style="display:' + (arts ? 'none' : 'flex') + '">' + esc(initial) + '</div>' +
-      '</div>' +
-      '<div class="camp-body">' +
-        '<div class="camp-game">' + esc(c.game || '未知游戏') + '</div>' +
-        '<h3 class="camp-title">' + esc(c.name || '(未命名活动)') + '</h3>' +
-        '<div class="camp-foot"><span class="badge b-' + st.key + '">' + st.label + '</span><span class="camp-time">' + esc(timeTxt) + '</span></div>' +
-      '</div></article>';
-  }).join('');
+  wrap.innerHTML = html;
 }
 
 async function loadCampaigns(force){
@@ -1040,16 +1194,18 @@ async function loadCampaigns(force){
     const r = await fetch('/api/campaigns' + (force ? '?force=1' : ''));
     const d = await r.json();
     if (d.ok === false) {
-      if (!campData) { campErr = d.msg || '拉取活动失败'; }
+      if (!hasCampData()) { campErr = d.msg || '拉取活动失败'; }
       campLoading = false;
       renderCampaigns();
       setTimeout(() => loadCampaigns(false), 5000);
       return;
     }
     campLoading = !!d.loading;
-    if (d.campaigns && d.campaigns.length) {
-      const changed = !campData || d.fetched_at !== campFetchedAt;
-      campData = d.campaigns;
+    const hasAny = (d.campaigns && d.campaigns.length) || (d.rewards && d.rewards.length);
+    if (hasAny) {
+      const changed = campData === null || d.fetched_at !== campFetchedAt;
+      campData = d.campaigns || [];
+      rewardData = d.rewards || [];
       campFetchedAt = d.fetched_at || 0;
       campErr = d.warn || '';
       if (changed) renderCampaigns();
@@ -1061,20 +1217,27 @@ async function loadCampaigns(force){
         }
       }
     } else if (d.loading) {
-      if (!campData) renderCampaigns();
+      if (!hasCampData()) renderCampaigns();
       setTimeout(() => loadCampaigns(false), 1200);
     } else {
-      if (!campData) { campErr = d.warn || '活动列表为空'; renderCampaigns(); }
+      if (!hasCampData()) { campErr = d.warn || '活动列表为空'; renderCampaigns(); }
     }
   } catch (e) {
-    if (!campData) { campErr = e.message; renderCampaigns(); }
+    if (!hasCampData()) { campErr = e.message; renderCampaigns(); }
     setTimeout(() => loadCampaigns(false), 5000);
   }
 }
 
-$('campGrid').addEventListener('click', e => {
+$('campWrap').addEventListener('click', e => {
   const card = e.target.closest('.camp');
   if (card) openCampaign(card.dataset.id);
+});
+$('kindTabs').addEventListener('click', e => {
+  const b = e.target.closest('.subtab');
+  if (!b) return;
+  kindFilter = b.dataset.k;
+  [...$('kindTabs').children].forEach(x => x.classList.toggle('active', x === b));
+  renderCampaigns();
 });
 $('campChips').addEventListener('click', e => {
   const ch = e.target.closest('.chip');
@@ -1084,7 +1247,7 @@ $('campChips').addEventListener('click', e => {
   renderCampaigns();
 });
 $('campSearch').addEventListener('input', e => { search = e.target.value; renderCampaigns(); });
-$('btnRefreshCamp').onclick = () => { if (!campData) { setSkeleton(12); } loadCampaigns(true); toast('正在刷新活动列表…'); };
+$('btnRefreshCamp').onclick = () => { if (!hasCampData()) { setSkeleton(12); } loadCampaigns(true); toast('正在刷新活动列表…'); };
 
 /* ---------------- modal ---------------- */
 function benefitHtml(dr){
@@ -1166,13 +1329,61 @@ function renderModalDetail(c, d){
     '</div>';
 }
 
+function renderRewardDetail(c){
+  const st = campaignState(c);
+  const art = hiBox(c.boxArt) || c.imageURL || '';
+  const bg = c.imageURL || art || '';
+  const timeTxt = st.key === 'ended' ? '已结束' : (st.upcoming ? fmtDate(c.startAt) + ' 开始' : '剩余 ' + fmtLeft(st.left));
+  const rows = [];
+  for (const grp of (c.groups || [])) {
+    const req = rewardReqText(grp);
+    for (const rw of (grp.rewards || [])) {
+      const thumb = rw.image
+        ? '<img class="drop-thumb" src="' + esc(rw.image) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">'
+        : '<div class="drop-thumb ph">' + ICON.gift + '</div>';
+      rows.push('<div class="drop"><div class="drop-thumbs">' + thumb + '</div>' +
+        '<div class="drop-main"><div class="drop-name">' + esc(rw.name || c.name || '奖励') + '</div>' +
+        '<div class="drop-ben">' + esc(c.name || '') + (c.isSitewide ? ' · 全站活动' : '') + '</div></div>' +
+        '<div class="drop-min">' + esc(req) + '</div></div>');
+    }
+  }
+  const totalRw = (c.groups || []).reduce((n, g) => n + ((g.rewards || []).length), 0);
+  const desc = c.summary ? '<div class="m-desc">' + esc(c.summary) + '</div>' : '';
+  const instr = c.instructions ? '<div class="m-desc" style="color:var(--dim);font-size:12.5px">' + esc(c.instructions) + '</div>' : '';
+  const links = [];
+  if (c.externalURL) links.push('<a class="btn sm" href="' + esc(c.externalURL) + '" target="_blank" rel="noopener">活动/兑换页面 ↗</a>');
+  if (c.detailsURL && c.detailsURL !== c.externalURL) links.push('<a class="btn sm" href="' + esc(c.detailsURL) + '" target="_blank" rel="noopener">在 Twitch 查看 ↗</a>');
+  $('modalContent').innerHTML =
+    '<div class="m-hero">' +
+      (bg ? '<img class="bg" src="' + esc(bg) + '" alt="">' : '') +
+      '<div class="shade"></div>' +
+      '<div class="m-hero-in">' +
+        (art ? '<img class="m-art" src="' + esc(art) + '" alt="" onerror="this.style.visibility=\'hidden\'">' : '') +
+        '<div style="min-width:0">' +
+          '<div class="m-game">' + esc(c.game || '奖励活动') + ' <span class="ktag" style="margin-left:4px">奖励活动</span></div>' +
+          '<div class="m-title">' + esc(c.name || '') + '</div>' +
+          '<div class="m-meta"><span class="badge b-' + st.key + '">' + st.label + '</span>' +
+            '<span>' + esc(fmtDate(c.startAt)) + ' → ' + esc(fmtDate(c.endAt)) + '</span>' +
+            '<span>· ' + esc(timeTxt) + '</span>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+    '</div>' +
+    '<div class="m-body">' + desc + instr +
+      '<div class="m-sec">解锁奖励 <span class="n">' + (totalRw ? totalRw + ' 个 · 订阅 / 观看达标解锁' : '') + '</span></div>' +
+      (rows.join('') || '<div class="empty" style="padding:26px"><b style="font-size:13.5px">该活动暂无奖励明细</b><span>请前往 Twitch 活动页查看</span></div>') +
+      '<div class="m-foot"><span class="m-note">来自 Twitch 掉宝与奖励页（rewardCampaignsAvailableToUser）</span><div class="row">' + links.join('') + '</div></div>' +
+    '</div>';
+}
+
 async function openCampaign(id, fromHash){
-  const c = (campData || []).find(x => x.id === id);
+  const c = (campData || []).find(x => x.id === id) || (rewardData || []).find(x => x.id === id);
   if (!c) return;
   modalId = id; modalCamp = c;
   if (!fromHash) { try { history.replaceState(null, '', '#camp=' + encodeURIComponent(id)); } catch (e) {} }
   document.body.style.overflow = 'hidden';
   $('modal').classList.add('open');
+  if (c.kind === 'reward') { renderRewardDetail(c); return; }
   if (detailCache[id]) { renderModalDetail(c, detailCache[id]); return; }
   openModalShell(c, true);
   try {
