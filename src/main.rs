@@ -376,7 +376,7 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
         false
     };
     let hls_sem = Arc::new(tokio::sync::Semaphore::new(12));
-    watch_sync(clients.clone(), channel_rx, notify.clone(), hls_sem).await;
+    watch_sync(clients.clone(), channel_rx, notify.clone(), hls_sem, global_state.clone()).await;
     info!("观看同步任务已成功启动");
     drop_sync(clients.clone(), home_dir, channel_rx2, notify.clone(), webhook_tx, weebhook_is_active, global_state.clone()).await;
     info!("掉宝进度追踪已启动");
@@ -534,10 +534,11 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
     Ok(())
 }
 
-async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Receiver<Option<Channel>>, notify: Arc<Notify>, hls_sem: Arc<tokio::sync::Semaphore>) {
+async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Receiver<Option<Channel>>, notify: Arc<Notify>, hls_sem: Arc<tokio::sync::Semaphore>, state: Arc<AppState>) {
     for client in clients {
         let notify = notify.clone();
         let hls_sem = hls_sem.clone();
+        let state = state.clone();
         let mut watch_rx = rx.clone();
         tokio::spawn(async move {
             let mut old_stream_name = String::new();
@@ -575,16 +576,32 @@ async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Re
                 let (stream_id, game_name, game_id) = match &now_watching_stream {
                     Some(s) => s.clone(),
                     None => {
-                        let stream_info = match client.get_stream_info(&watching.channel_login).await {
-                            Ok(info) => info,
-                            Err(e) => {
-                                error!("获取频道 {} 的直播信息失败：{e}", watching.channel_login);
-                                continue;
+                        // 同一频道所有账号共享 20 秒直播信息缓存；缓存过期时只放一个账号去拉，其余复用
+                        let mut cache = state.stream_info_cache.lock().await;
+                        let fresh = cache
+                            .get(&watching.channel_login)
+                            .filter(|(t, _)| t.elapsed() < Duration::from_secs(20))
+                            .map(|(_, v)| v.clone());
+                        let info_opt = if let Some(v) = fresh {
+                            v
+                        } else {
+                            match client.get_stream_info(&watching.channel_login).await {
+                                Ok(info) => {
+                                    let val = info.stream.map(|s| (s.id, info.broadcastSettings.game.name, info.broadcastSettings.game.id));
+                                    cache.insert(watching.channel_login.clone(), (Instant::now(), val.clone()));
+                                    let cutoff = Duration::from_secs(90);
+                                    cache.retain(|_, (t, _)| t.elapsed() < cutoff);
+                                    val
+                                }
+                                Err(e) => {
+                                    drop(cache);
+                                    error!("获取频道 {} 的直播信息失败：{e}", watching.channel_login);
+                                    continue;
+                                }
                             }
                         };
-
-                        if let Some(stream) = stream_info.stream {
-                            let data = (stream.id, stream_info.broadcastSettings.game.name, stream_info.broadcastSettings.game.id);
+                        drop(cache);
+                        if let Some(data) = info_opt {
                             now_watching_stream = Some(data.clone());
                             data
                         } else {
@@ -706,7 +723,7 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
                     None => {
                         tokio::select! {
                             _ = rx_watch_clone.changed() => {},
-                            _ = sleep(Duration::from_secs(30)) => {},
+                            _ = sleep(Duration::from_secs(60)) => {},
                         };
                         continue;
                     }
@@ -718,7 +735,7 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
                         error!("获取频道 {} 的掉宝进度失败：{e}", watching.channel_login);
                         tokio::select! {
                             _ = rx_watch_clone.changed() => {},
-                            _ = sleep(Duration::from_secs(30)) => {},
+                            _ = sleep(Duration::from_secs(60)) => {},
                         };
                         continue;
                     }
@@ -813,7 +830,7 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
 
                 tokio::select! {
                     _ = rx_watch_clone.changed() => {},
-                    _ = sleep(Duration::from_secs(30)) => {},
+                    _ = sleep(Duration::from_secs(60)) => {},
                 }
             }
         });
@@ -828,7 +845,7 @@ async fn sweep_claim_all(clients: Vec<Arc<TwitchClient>>, drop_id_tx: UnboundedS
             let init_ms = { let mut r = rand::rng(); r.random_range(0..60000u64) };
             sleep(Duration::from_millis(init_ms)).await;
             loop {
-                sleep(Duration::from_secs({ let mut r = rand::rng(); 120 + r.random_range(0..30u64) })).await;
+                sleep(Duration::from_secs({ let mut r = rand::rng(); 240 + r.random_range(0..30u64) })).await;
 
                 let inv = match client.get_inventory().await {
                     Ok(inv) => inv,

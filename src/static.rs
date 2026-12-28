@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::Arc, time::{Duration, Instant}};
 
 use tokio::{sync::{Mutex, Notify}, time::sleep};
 use twitch_gql_rs::{TwitchClient, structs::{Channels, GameDirectory}};
@@ -23,6 +23,8 @@ pub struct AppState {
     pub reward_targets: Mutex<HashSet<String>>,
     /// 奖励活动调度器唤醒 update_stream 重新计算频道优先级
     pub reward_notify: Notify,
+    /// 频道直播信息短缓存（同一频道所有账号共享，避免几百个账号同时 get_stream_info 打爆桥接器）
+    pub stream_info_cache: Mutex<HashMap<String, (Instant, Option<(String, String, String)>)>>,
     pub cache_path: std::sync::OnceLock<PathBuf>,
 }
 
