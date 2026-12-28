@@ -375,9 +375,12 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
     } else {
         false
     };
+    // HLS 观看模拟只给前 N 个账号做（单个账号每 ~20s 需要 1 次播放列表 + 6 个分片 HEAD，
+    // 几百个账号同时做会把代理与 Twitch CDN 打爆）；其余账号仍保留 spade 心跳。
+    let hls_limit: usize = std::env::var("REWARD_HLS_ACCOUNTS").ok().and_then(|s| s.parse().ok()).unwrap_or(32);
     let hls_sem = Arc::new(tokio::sync::Semaphore::new(12));
-    watch_sync(clients.clone(), channel_rx, notify.clone(), hls_sem, global_state.clone()).await;
-    info!("观看同步任务已成功启动");
+    watch_sync(clients.clone(), channel_rx, notify.clone(), hls_sem, global_state.clone(), hls_limit).await;
+    info!("观看同步任务已成功启动（HLS 模拟账号上限 {} 个）", hls_limit);
     drop_sync(clients.clone(), home_dir, channel_rx2, notify.clone(), webhook_tx, weebhook_is_active, global_state.clone()).await;
     info!("掉宝进度追踪已启动");
     sweep_claim_all(clients.clone(), drop_id_tx, global_state.clone()).await;
@@ -388,8 +391,9 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
     let reward_client = client.clone();
     let reward_state = global_state.clone();
     let reward_notify = notify.clone();
+    let claim_clients: Vec<Arc<TwitchClient>> = clients.iter().take(hls_limit).cloned().collect();
     tokio::spawn(async move {
-        reward_watch_scheduler(reward_client, reward_watch_rx, reward_notify, reward_state).await;
+        reward_watch_scheduler(reward_client, reward_watch_rx, reward_notify, reward_state, claim_clients).await;
     });
     info!("新版奖励活动观看调度已启动");
 
@@ -534,8 +538,9 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
     Ok(())
 }
 
-async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Receiver<Option<Channel>>, notify: Arc<Notify>, hls_sem: Arc<tokio::sync::Semaphore>, state: Arc<AppState>) {
-    for client in clients {
+async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Receiver<Option<Channel>>, notify: Arc<Notify>, hls_sem: Arc<tokio::sync::Semaphore>, state: Arc<AppState>, hls_limit: usize) {
+    for (client_idx, client) in clients.into_iter().enumerate() {
+        let do_hls = client_idx < hls_limit;
         let notify = notify.clone();
         let hls_sem = hls_sem.clone();
         let state = state.clone();
@@ -617,24 +622,26 @@ async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Re
                 };
 
                 // 新版掉宝/奖励活动由播放侧计数：每 ~20s 用 HLS 播放列表 + 分片 HEAD 模拟观看
-                let hls_res = {
-                    let _permit = tokio::select! {
-                        p = hls_sem.acquire() => match p {
-                            Ok(p) => p,
-                            Err(_) => continue,
-                        },
-                        _ = watch_rx.changed() => continue,
+                if do_hls {
+                    let hls_res = {
+                        let _permit = tokio::select! {
+                            p = hls_sem.acquire() => match p {
+                                Ok(p) => p,
+                                Err(_) => continue,
+                            },
+                            _ = watch_rx.changed() => continue,
+                        };
+                        client.send_watch_hls_cached(&watching.channel_login, &mut hls_cache).await
                     };
-                    client.send_watch_hls_cached(&watching.channel_login, &mut hls_cache).await
-                };
-                match hls_res {
-                    Ok(_) => { last_hls_ok = Some(Instant::now()); }
-                    Err(e) => {
-                        if last_warn.elapsed() >= Duration::from_secs(300) {
-                            last_warn = Instant::now();
-                            warn!("频道 {} HLS 观看模拟失败：{e}", watching.channel_login);
-                        } else {
-                            debug!("频道 {} HLS 观看模拟失败：{e}", watching.channel_login);
+                    match hls_res {
+                        Ok(_) => { last_hls_ok = Some(Instant::now()); }
+                        Err(e) => {
+                            if last_warn.elapsed() >= Duration::from_secs(300) {
+                                last_warn = Instant::now();
+                                warn!("频道 {} HLS 观看模拟失败：{e}", watching.channel_login);
+                            } else {
+                                debug!("频道 {} HLS 观看模拟失败：{e}", watching.channel_login);
+                            }
                         }
                     }
                 }
@@ -698,7 +705,7 @@ async fn drop_sync(clients: Vec<Arc<TwitchClient>>, home_dir: &Path, rx_watch: t
         let bars = bars.clone();
         let state_clone = state.clone();
         let mut rx_watch_clone = rx_watch.clone();
-        let init_delay_ms = rng().random_range(0..15000u64);
+        let init_delay_ms = rng().random_range(0..40000u64);
 
         tokio::spawn(async move {
             // 错开各账号首次请求时间，避免上百账号同时打爆桥接器
@@ -842,7 +849,7 @@ async fn sweep_claim_all(clients: Vec<Arc<TwitchClient>>, drop_id_tx: UnboundedS
         let drop_id_tx = drop_id_tx.clone();
         let state = state.clone();
         tokio::spawn(async move {
-            let init_ms = { let mut r = rand::rng(); r.random_range(0..60000u64) };
+            let init_ms = { let mut r = rand::rng(); r.random_range(0..150000u64) };
             sleep(Duration::from_millis(init_ms)).await;
             loop {
                 sleep(Duration::from_secs({ let mut r = rand::rng(); 240 + r.random_range(0..30u64) })).await;
@@ -966,6 +973,7 @@ async fn reward_watch_scheduler(
     mut watch_rx: tokio::sync::watch::Receiver<Option<Channel>>,
     notify: Arc<Notify>,
     state: Arc<AppState>,
+    claim_clients: Vec<Arc<TwitchClient>>,
 ) {
     use twitch_gql_rs::structs::RewardCampaign;
     let mut campaigns: Vec<RewardCampaign> = Vec::new();
@@ -1071,10 +1079,9 @@ async fn reward_watch_scheduler(
                     continue;
                 }
                 claim_attempt_at.insert(key, Instant::now());
-                let cls = state.accounts.lock().await.clone();
-                if let Some(cls) = cls {
-                    info!("奖励组「{gname}」满足条件，开始为 {} 个账号领取……", cls.len());
-                    tokio::spawn(claim_reward_groups(cls, cid, gid, gname));
+                if !claim_clients.is_empty() {
+                    info!("奖励组「{gname}」满足条件，开始为 {} 个账号领取……", claim_clients.len());
+                    tokio::spawn(claim_reward_groups(claim_clients.clone(), cid, gid, gname));
                 }
             }
         }

@@ -157,7 +157,7 @@ async fn get_headers(
 
 async fn build_client (twitch_client: &TwitchClient, proxy: &Option<String>) -> Result<Client, SystemError> {
     let headers = get_headers(&twitch_client.client_id, &twitch_client.user_agent, &twitch_client.device_id, &twitch_client.access_token).await?;
-    let mut builder = ClientBuilder::new().default_headers(headers).timeout(std::time::Duration::from_secs(35));
+    let mut builder = ClientBuilder::new().default_headers(headers).timeout(std::time::Duration::from_secs(60));
 
     if let Some(pr) = &proxy {
         let proxy = Proxy::all(pr).map_err(|e| SystemError::InvalidProxy { proxy_url: pr.to_string(), details: e.to_string() })?;

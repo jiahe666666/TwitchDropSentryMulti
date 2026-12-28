@@ -34,7 +34,7 @@ var (
 	proxyURL string
 	debugLog bool
 	clientPool sync.Pool
-	reqSem     = make(chan struct{}, 24)
+	reqSem     = make(chan struct{}, 64)
 	nReq      atomic.Int64
 	nErr      atomic.Int64
 )
