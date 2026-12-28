@@ -150,106 +150,105 @@ pub async fn send_watch (client: &Client, user_id: &str, channel_login: &str, br
         return Err(TwitchError::TwitchError("Error while sending watch event".into()));
     }
 }
+/// 单次 HLS 观看尝试；任何失败都会清空播放列表缓存，避免复用过期/限流的 URL。
+async fn hls_watch_once (client: &Client, channel_login: &str, cache: &mut Option<String>) -> Result<(), TwitchError> {
+    let stream_url = match cache.clone() {
+        Some(u) => u,
+        None => {
+            let playback = playback_access_token(client, channel_login).await?;
+            let usher_url = format!("https://usher.ttvnw.net/api/channel/hls/{}.m3u8", channel_login);
+            let resp = client
+                .get(&usher_url)
+                .query(&[("sig", playback.signature.as_str()), ("token", playback.value.as_str())])
+                .header("Connection", "close")
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                return Err(TwitchError::HttpError(resp.status().as_u16()));
+            }
+            let qualities = resp.text().await?;
+            let trimmed = qualities.trim_start();
+            if trimmed.starts_with('[') {
+                return Err(TwitchError::TwitchError(format!("usher error: {}", trimmed.chars().take(160).collect::<String>())));
+            }
+            let url = qualities
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("http"))
+                .last()
+                .map(str::to_string)
+                .ok_or_else(|| TwitchError::MissingField("usher variant url".into()))?;
+            *cache = Some(url.clone());
+            url
+        }
+    };
+    let playlist_resp = client
+        .get(&stream_url)
+        .header("Connection", "close")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await?;
+    let status = playlist_resp.status().as_u16();
+    if status >= 400 {
+        return Err(TwitchError::HttpError(status));
+    }
+    let playlist = playlist_resp.text().await?;
+    let chunks: Vec<String> = playlist
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("http"))
+        .map(str::to_string)
+        .collect();
+    if chunks.is_empty() {
+        return Err(TwitchError::MissingField("hls chunks".into()));
+    }
+    // 实测 5~6 个最近分片的 HEAD 已足以推进进度（15 个全 HEAD 请求量是 3 倍），上限取 6 个控制并发。
+    let mut set = tokio::task::JoinSet::new();
+    for chunk in chunks.into_iter().take(6) {
+        let c = client.clone();
+        set.spawn(async move {
+            match c.head(&chunk).timeout(Duration::from_secs(6)).send().await {
+                Ok(r) => r.status().as_u16(),
+                Err(_) => 0,
+            }
+        });
+    }
+    let collect = async {
+        let mut ok = 0u32;
+        while let Some(res) = set.join_next().await {
+            if let Ok(200) = res {
+                ok += 1;
+            }
+        }
+        ok
+    };
+    let ok = tokio::time::timeout(Duration::from_secs(12), collect).await.unwrap_or(0);
+    set.abort_all();
+    if ok == 0 {
+        return Err(TwitchError::TwitchError("no HLS chunk HEAD succeeded".into()));
+    }
+    Ok(())
+}
+
 /// 通过 HLS 播放列表 + 分片 HEAD 模拟观看（与 TwitchDropsMiner 的 send_watch 一致）：
 /// 新版奖励活动 / 掉宝进度由播放侧计数，仅发 spade minute-watched 不再推进。
-/// 首次会调用 PlaybackAccessToken + usher 获取最低画质媒体播放列表 URL 并缓存到 `cache`，
-/// 后续 tick 只 GET 该媒体列表并并发 HEAD 所有分片。
+/// 传输层抖动（代理连接重置 / 偶发 502 / 过期播放列表）时重建播放列表 URL 并最多重试 3 次。
 pub async fn send_watch_hls_cached (client: &Client, channel_login: &str, cache: &mut Option<String>) -> Result<(), TwitchError> {
-    for attempt in 0..2 {
-        let stream_url = match cache.clone() {
-            Some(u) => u,
-            None => {
-                let playback = playback_access_token(client, channel_login).await?;
-                let usher_url = format!("https://usher.ttvnw.net/api/channel/hls/{}.m3u8", channel_login);
-                let resp = client
-                    .get(&usher_url)
-                    .query(&[("sig", playback.signature.as_str()), ("token", playback.value.as_str())])
-                    .header("Connection", "close")
-                    .timeout(Duration::from_secs(12))
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    return Err(TwitchError::HttpError(resp.status().as_u16()));
-                }
-                let qualities = resp.text().await?;
-                let trimmed = qualities.trim_start();
-                if trimmed.starts_with('[') {
-                    return Err(TwitchError::TwitchError(format!("usher error: {}", trimmed.chars().take(160).collect::<String>())));
-                }
-                let url = qualities
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| l.starts_with("http"))
-                    .last()
-                    .map(str::to_string)
-                    .ok_or_else(|| TwitchError::MissingField("usher variant url".into()))?;
-                *cache = Some(url.clone());
-                url
-            }
-        };
-        let playlist_resp = client
-            .get(&stream_url)
-            .header("Connection", "close")
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await?;
-        let status = playlist_resp.status().as_u16();
-        if status == 403 || status == 404 || status >= 500 {
-            *cache = None;
-            if attempt == 0 {
-                continue;
-            }
-            return Err(TwitchError::HttpError(status));
+    let mut last_err: Option<TwitchError> = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
         }
-        if status >= 400 {
-            return Err(TwitchError::HttpError(status));
-        }
-        let playlist = playlist_resp.text().await?;
-        let chunks: Vec<String> = playlist
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.starts_with("http"))
-            .map(str::to_string)
-            .collect();
-        if chunks.is_empty() {
-            *cache = None;
-            if attempt == 0 {
-                continue;
+        match hls_watch_once(client, channel_login, cache).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                *cache = None;
+                last_err = Some(e);
             }
-            return Err(TwitchError::MissingField("hls chunks".into()));
         }
-        // 实测 5~6 个最近分片的 HEAD 已足以推进进度（15 个全 HEAD 请求量是 3 倍），上限取 6 个控制并发。
-        let mut set = tokio::task::JoinSet::new();
-        for chunk in chunks.into_iter().take(6) {
-            let c = client.clone();
-            set.spawn(async move {
-                match c.head(&chunk).timeout(Duration::from_secs(6)).send().await {
-                    Ok(r) => r.status().as_u16(),
-                    Err(_) => 0,
-                }
-            });
-        }
-        let collect = async {
-            let mut ok = 0u32;
-            while let Some(res) = set.join_next().await {
-                if let Ok(200) = res {
-                    ok += 1;
-                }
-            }
-            ok
-        };
-        let ok = tokio::time::timeout(Duration::from_secs(12), collect).await.unwrap_or(0);
-        set.abort_all();
-        if ok == 0 {
-            *cache = None;
-            if attempt == 0 {
-                continue;
-            }
-            return Err(TwitchError::TwitchError("no HLS chunk HEAD succeeded".into()));
-        }
-        return Ok(());
     }
-    Err(TwitchError::TwitchError("HLS watch failed".into()))
+    Err(last_err.unwrap_or_else(|| TwitchError::TwitchError("HLS watch failed".into())))
 }
 
 pub async fn send_watch_hls (client: &Client, channel_login: &str) -> Result<(), TwitchError> {

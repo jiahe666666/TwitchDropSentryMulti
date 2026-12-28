@@ -404,8 +404,9 @@ async fn main_logic (client: Arc<TwitchClient> ,grouped: BTreeMap<usize, VecDequ
     let reward_state = global_state.clone();
     let reward_notify = notify.clone();
     let claim_clients: Vec<Arc<TwitchClient>> = clients.iter().take(hls_limit).cloned().collect();
+    let games_priority: Vec<String> = games.iter().cloned().collect();
     tokio::spawn(async move {
-        reward_watch_scheduler(reward_client, reward_watch_rx, reward_notify, reward_state, claim_clients).await;
+        reward_watch_scheduler(reward_client, reward_watch_rx, reward_notify, reward_state, claim_clients, games_priority).await;
     });
     info!("新版奖励活动观看调度已启动");
 
@@ -563,7 +564,7 @@ async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Re
             let mut hls_cache: Option<String> = None;
             let mut last_hls_ok: Option<Instant> = None;
             let mut last_spade: Option<Instant> = None;
-            let mut last_warn = Instant::now() - Duration::from_secs(3600);
+            let mut tick_rng = { let mut r = rng(); SmallRng::from_rng(&mut r) };
             loop {
                 let watching = {
                     let current = watch_rx.borrow();
@@ -648,8 +649,20 @@ async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Re
                     match hls_res {
                         Ok(_) => { last_hls_ok = Some(Instant::now()); }
                         Err(e) => {
-                            if last_warn.elapsed() >= Duration::from_secs(300) {
-                                last_warn = Instant::now();
+                            // 32 个账号的 HLS tick 可能同时失败，全局每 5 分钟只打一条 WARN
+                            static LAST_HLS_WARN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                            let now_s = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let prev = LAST_HLS_WARN.load(std::sync::atomic::Ordering::Relaxed);
+                            let allow = now_s.saturating_sub(prev) >= 300
+                                && LAST_HLS_WARN.compare_exchange(
+                                    prev, now_s,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                ).is_ok();
+                            if allow {
                                 warn!("频道 {} HLS 观看模拟失败：{e}", watching.channel_login);
                             } else {
                                 debug!("频道 {} HLS 观看模拟失败：{e}", watching.channel_login);
@@ -668,9 +681,11 @@ async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Re
                 }
 
                 let _ = last_hls_ok;
+                // 加 0~4s 随机抖动，避免 32 个账号同时打同一 HLS 播放列表被 CDN 限流
+                let tick_ms = WATCH_TICK * 1000 + tick_rng.random_range(0..4000u64);
                 tokio::select! {
                     _ = watch_rx.changed() => {},
-                    _ = sleep(Duration::from_secs(WATCH_TICK)) => {},
+                    _ = sleep(Duration::from_millis(tick_ms)) => {},
                 }
             }
         });
@@ -1001,9 +1016,11 @@ async fn reward_watch_scheduler(
     notify: Arc<Notify>,
     state: Arc<AppState>,
     claim_clients: Vec<Arc<TwitchClient>>,
+    games_priority: Vec<String>,
 ) {
     use twitch_gql_rs::structs::RewardCampaign;
     let mut campaigns: Vec<RewardCampaign> = Vec::new();
+    let mut campaign_games: HashMap<String, String> = HashMap::new();
     let mut campaigns_at = Instant::now() - Duration::from_secs(3600);
     let mut target: Option<Channel> = None;
     let mut target_campaigns: HashSet<String> = HashSet::new();
@@ -1039,6 +1056,12 @@ async fn reward_watch_scheduler(
                         watchable.len(),
                         watchable.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(" / ")
                     );
+                    campaign_games.clear();
+                    for c in &watchable {
+                        if let Some(g) = c.game.as_ref() {
+                            campaign_games.insert(c.id.clone(), g.displayName.clone());
+                        }
+                    }
                     campaigns = watchable;
                     campaigns_at = Instant::now();
                 }
@@ -1165,10 +1188,26 @@ async fn reward_watch_scheduler(
                     Err(e) => debug!("获取奖励活动 {}（{}）参与频道失败：{e}", cid, cid),
                 }
             }
+            // 目标频道选择：先按 games.txt 的游戏优先级（靠前优先），再按覆盖活动数、观众数
+            let game_rank = |cid: &String| -> u32 {
+                let unlisted = games_priority.len() as u32 + 1;
+                match campaign_games.get(cid) {
+                    Some(g) if !g.trim().is_empty() => {
+                        let gl = g.trim().to_lowercase();
+                        games_priority.iter().position(|x| x.trim().to_lowercase() == gl)
+                            .map(|i| i as u32)
+                            .unwrap_or(unlisted)
+                    }
+                    _ => unlisted,
+                }
+            };
             let best = candidates
                 .into_iter()
                 .filter(|(id, _)| consumed.get(id).map(|t| t.elapsed() > Duration::from_secs(180)).unwrap_or(true))
-                .max_by_key(|(_, (_, cnt, viewers, _))| (*cnt, *viewers));
+                .max_by_key(|(_, (_, cnt, viewers, cset))| {
+                    let best_rank = cset.iter().map(game_rank).min().unwrap_or(u32::MAX / 2);
+                    (u32::MAX - best_rank, *cnt, *viewers)
+                });
             if let Some((_id, (ch, cnt, viewers, cset))) = best {
                 state.channel_pool.lock().await.insert(ch.clone());
                 state.reward_targets.lock().await.insert(ch.channel_id.clone());
@@ -1180,7 +1219,18 @@ async fn reward_watch_scheduler(
                 if !same {
                     notify.notify_one();
                 }
-                info!("新版奖励活动观看目标：{}（覆盖 {} 个活动，观众 {}）", ch.channel_login, cnt, viewers);
+                let top_rank = target_campaigns.iter().map(game_rank).min().unwrap_or(u32::MAX / 2);
+                let top_game = target_campaigns.iter()
+                    .filter(|cid| game_rank(cid) == top_rank)
+                    .filter_map(|cid| campaign_games.get(cid))
+                    .next()
+                    .cloned()
+                    .unwrap_or_default();
+                info!(
+                    "新版奖励活动观看目标：{}（覆盖 {} 个活动，观众 {}，最高优先级游戏：{}）",
+                    ch.channel_login, cnt, viewers,
+                    if top_game.is_empty() { "未指定".to_string() } else { top_game }
+                );
             } else {
                 debug!("新版奖励活动暂无可看的直播参与频道（可能指定主播未开播）");
             }
