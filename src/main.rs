@@ -970,34 +970,92 @@ async fn release_reward_channel(state: &Arc<AppState>, ch: &Channel) {
     state.channel_pool.lock().await.remove(ch);
 }
 
-async fn claim_reward_groups(clients: Vec<Arc<TwitchClient>>, campaign_id: String, group_id: String, group_name: String) {
+async fn claim_reward_groups(
+    clients: Vec<Arc<TwitchClient>>,
+    campaign_id: String,
+    group_id: String,
+    group_name: String,
+    rewards: Vec<(String, String)>,
+) {
     let total = clients.len();
-    let results: Vec<(Result<(), String>,)> = futures_util::stream::iter(clients.into_iter().map(|client| {
+    let results: Vec<(Result<Vec<String>, String>,)> = futures_util::stream::iter(clients.into_iter().map(|client| {
         let cid = campaign_id.clone();
         let gid = group_id.clone();
+        let gname = group_name.clone();
+        let rewards = rewards.clone();
         async move {
             let uid = client.user_id.clone().unwrap_or_default();
             if uid.is_empty() {
                 return (Err("no user_id".to_string()),);
             }
             let inst = format!("{uid}#{cid}#{gid}");
-            match client.claim_drop(&inst).await {
-                Ok(_) => (Ok(()),),
-                Err(ClaimDropError::DropAlreadyClaimed) => (Ok(()),),
-                Err(e) => (Err(e.to_string()),),
+            let claim_res = match client.claim_drop(&inst).await {
+                Ok(_) => Ok(()),
+                Err(ClaimDropError::DropAlreadyClaimed) => Ok(()),
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(e) = claim_res {
+                return (Err(e),);
             }
+            // 领取成功后立刻用 RewardCodeModal 查询兑换码，写入项目根 rewards_codes.jsonl
+            let login = client.login.clone().unwrap_or_default();
+            let mut lines = Vec::new();
+            for (rid, rname) in &rewards {
+                match client.get_reward_code(&cid, rid).await {
+                    Ok(Some(code)) => {
+                        let raw = code.value.trim().to_string();
+                        let clean = raw.trim_end_matches(',').trim().to_string();
+                        let line = serde_json::json!({
+                            "at": chrono::Utc::now().to_rfc3339(),
+                            "account": login,
+                            "user_id": uid,
+                            "campaign_id": cid,
+                            "reward_group_id": gid,
+                            "reward_group": gname,
+                            "reward_id": rid,
+                            "reward_name": rname,
+                            "code": raw,
+                            "code_clean": clean,
+                            "expires_at": code.expiresAt,
+                        }).to_string();
+                        lines.push(line);
+                    }
+                    Ok(None) => {
+                        debug!("奖励「{rname}」({rid}) 暂无兑换码（可能为直发/账号绑定奖励）");
+                    }
+                    Err(e) => debug!("查询奖励「{rname}」兑换码失败：{e}"),
+                }
+            }
+            debug!("账号 {login} 领取奖励组 {gname} 完成，取得 {} 个兑换码", lines.len());
+            (Ok(lines),)
         }
     })).buffer_unordered(8).collect().await;
     let mut ok = 0usize;
     let mut fail = 0usize;
     let mut sample_err: Option<String> = None;
+    let mut code_lines: Vec<String> = Vec::new();
     for (r,) in results {
         match r {
-            Ok(_) => ok += 1,
+            Ok(lines) => { ok += 1; code_lines.extend(lines); }
             Err(e) => {
                 fail += 1;
                 if sample_err.is_none() { sample_err = Some(e); }
             }
+        }
+    }
+    if !code_lines.is_empty() {
+        use tokio::io::AsyncWriteExt;
+        let path = "rewards_codes.jsonl";
+        let payload = code_lines.join("\n") + "\n";
+        let res = async {
+            let mut f = tokio::fs::OpenOptions::new().create(true).append(true).open(path).await?;
+            f.write_all(payload.as_bytes()).await?;
+            Ok::<(), std::io::Error>(())
+        }.await;
+        if let Err(e) = res {
+            warn!("写入 {path} 失败：{e}");
+        } else {
+            info!("已写入 {} 条兑换码到 {path}", code_lines.len());
         }
     }
     if fail > 0 {
@@ -1074,7 +1132,7 @@ async fn reward_watch_scheduler(
 
         // 1) 查询每个活动进度，归类「需要继续观看」与「奖励可领取」
         let mut needing: Vec<String> = Vec::new();
-        let mut ready: Vec<(String, String, String)> = Vec::new();
+        let mut ready: Vec<(String, String, String, Vec<(String, String)>)> = Vec::new();
         let mut progress_failed = false;
         for c in &campaigns {
             let prog = match client.get_reward_campaign_progress(&c.id).await {
@@ -1105,15 +1163,18 @@ async fn reward_watch_scheduler(
                 let rep = pc.repeatableConfig.as_ref();
                 let repeat_times = rep.map(|r| r.repeatableTimes).unwrap_or(1);
                 let need_all = rep.map(|r| r.shouldCompleteAllRepeatsToEarn).unwrap_or(false);
+                let reward_items: Vec<(String, String)> = g.rewards.iter()
+                    .map(|r| (r.id.clone(), r.name.clone()))
+                    .collect();
                 if cur < minutes {
                     need_this = true;
                 } else if repeat_times > 1 && need_all {
                     if grants >= repeat_times {
-                        ready.push((prog.id.clone(), g.id.clone(), g.name.clone()));
+                        ready.push((prog.id.clone(), g.id.clone(), g.name.clone(), reward_items));
                     }
                     // 其余情况：当前窗口额度已满，等待下一个日窗口，不算 needing
                 } else {
-                    ready.push((prog.id.clone(), g.id.clone(), g.name.clone()));
+                    ready.push((prog.id.clone(), g.id.clone(), g.name.clone(), reward_items));
                 }
             }
             if need_this {
@@ -1123,7 +1184,7 @@ async fn reward_watch_scheduler(
 
         // 2) 领取已满足条件的奖励组（给全部已加载账号）
         if !ready.is_empty() {
-            for (cid, gid, gname) in ready {
+            for (cid, gid, gname, rewards) in ready {
                 let key = format!("{cid}#{gid}");
                 if claim_attempt_at.get(&key).map(|t| t.elapsed() < Duration::from_secs(600)).unwrap_or(false) {
                     continue;
@@ -1131,7 +1192,7 @@ async fn reward_watch_scheduler(
                 claim_attempt_at.insert(key, Instant::now());
                 if !claim_clients.is_empty() {
                     info!("奖励组「{gname}」满足条件，开始为 {} 个账号领取……", claim_clients.len());
-                    tokio::spawn(claim_reward_groups(claim_clients.clone(), cid, gid, gname));
+                    tokio::spawn(claim_reward_groups(claim_clients.clone(), cid, gid, gname, rewards));
                 }
             }
         }

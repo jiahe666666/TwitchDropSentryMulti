@@ -616,3 +616,16 @@ pub struct RewardParticipant {
     #[serde(default)]
     pub stream: Option<RewardParticipantStream>,
 }
+
+#[derive(Deserialize, Serialize, Debug, Default, Clone, PartialEq, Eq, Hash)]
+#[allow(non_snake_case)]
+pub struct RewardCode {
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub rewardID: String,
+    #[serde(default)]
+    pub rewardCampaignID: String,
+    #[serde(default)]
+    pub expiresAt: Option<String>,
+}

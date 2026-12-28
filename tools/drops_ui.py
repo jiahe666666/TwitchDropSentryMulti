@@ -163,6 +163,13 @@ def start_miner(debug=None):
     env = os.environ.copy()
     env["KSD_INTEGRITY_FILE"] = str(INTEGRITY)
     env["TWITCH_GQL_URL"] = BRIDGE_URL
+    tune = read_json(APP / "tuning.json", {})
+    if isinstance(tune, dict):
+        for env_key, cfg_key in (("MAX_ACTIVE_ACCOUNTS", "max_active_accounts"),
+                                 ("REWARD_HLS_ACCOUNTS", "reward_hls_accounts")):
+            v = tune.get(cfg_key)
+            if v not in (None, ""):
+                env[env_key] = str(v)
     f = MINER_OUT.open("ab")
     p = subprocess.Popen(
         cmd, cwd=str(APP), env=env, stdin=subprocess.DEVNULL,

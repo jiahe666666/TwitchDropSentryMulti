@@ -437,3 +437,36 @@ pub async fn channel_reward_progress (client: &Client, channel_id: &str) -> Resu
     let out: Vec<RewardCampaignProgress> = serde_json::from_value(list)?;
     Ok(out)
 }
+
+/// 查询已领取奖励活动的兑换码（前端 RewardCodeModal 使用的同款查询）。
+/// 返回 None 表示尚未领取或平台未生成兑换码。
+pub async fn reward_code (client: &Client, campaign_id: &str, reward_id: &str) -> Result<Option<RewardCode>, TwitchError> {
+    let query = r#"query RewardCodeModal($rewardCampaignID: ID!, $rewardID: ID!) {
+  currentUser {
+    id
+    inventory {
+      rewardValue(rewardCampaignID: $rewardCampaignID, rewardID: $rewardID) {
+        value
+        rewardID
+        rewardCampaignID
+        expiresAt
+      }
+    }
+  }
+}"#;
+    let gql = GQLOperation::new("RewardCodeModal")
+        .with_variables(json!({ "rewardCampaignID": campaign_id, "rewardID": reward_id }))
+        ._with_query(query);
+    let gql = client.post(gql_url()).json(&gql).send().await?;
+    check_response_error(&gql).await?;
+    let gql: Value = gql.json().await?;
+    let val = gql.pointer("/data/currentUser/inventory/rewardValue").cloned().unwrap_or(Value::Null);
+    if val.is_null() {
+        return Ok(None);
+    }
+    let code: RewardCode = serde_json::from_value(val)?;
+    if code.value.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(code))
+}

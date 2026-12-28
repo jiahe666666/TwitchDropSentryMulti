@@ -53,7 +53,7 @@ mod api;
 use gql::*;
 use api::*;
 
-use crate::{client_type::ClientType, structs::{AvailableDrops, CampaignDetails, ClaimDrop, CurrentDrop, Drops, GameDirectory, GetInventory, PlaybackAccessToken, RewardCampaign, RewardCampaignProgress, RewardParticipant, StreamInfo}};
+use crate::{client_type::ClientType, structs::{AvailableDrops, CampaignDetails, ClaimDrop, CurrentDrop, Drops, GameDirectory, GetInventory, PlaybackAccessToken, RewardCampaign, RewardCampaignProgress, RewardCode, RewardParticipant, StreamInfo}};
 /// All data structures used in the project
 pub mod structs;
 /// Client types
@@ -402,6 +402,11 @@ impl TwitchClient {
     pub async fn get_channel_reward_progress (&self, channel_id: &str) -> Result<Vec<RewardCampaignProgress>, TwitchError> {
         let list = channel_reward_progress(&self.client, channel_id).await?;
         Ok(list)
+    }
+
+    /// 已领取奖励活动的兑换码（RewardCodeModal）。
+    pub async fn get_reward_code (&self, campaign_id: &str, reward_id: &str) -> Result<Option<RewardCode>, TwitchError> {
+        reward_code(&self.client, campaign_id, reward_id).await
     }
 
     /// 通过 HLS 播放列表 + 分片 HEAD 模拟观看（推进新版掉宝/奖励活动进度），复用缓存的最低画质播放列表 URL。
