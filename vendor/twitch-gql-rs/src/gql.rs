@@ -336,6 +336,29 @@ pub async fn slug_redirect (client: &Client, game_name: &str) -> Result<String, 
 // 新版奖励活动（Rewards / Collections）相关查询
 // ---------------------------------------------------------------------------
 
+/// 当前账号仍「可领取/可参与」的奖励活动 ID（ViewerDropsDashboard.rewardCampaignsAvailableToUser）。
+/// 限量活动（"While supplies last!"）库存耗尽后会被 Twitch 从该列表移除，而 dropsCampaign
+/// 进度接口仍返回 ACTIVE / CLAIMABLE、claim 也只返回 ELIGIBLE_FOR_ALL 却发不出码；
+/// 据此可判定「已售罄」，停止无效的观看与领取重试。
+pub async fn reward_campaigns_available (client: &Client) -> Result<Vec<String>, TwitchError> {
+    let gql = GQLOperation::new("ViewerDropsDashboard")
+        .with_extensions("69750554e0a81492f2d343558f84bdf3e324767650a2dbb6e79a3c629b4548cf")
+        .with_variables(json!({ "fetchRewardCampaigns": true }));
+    let gql = client.post(gql_url()).json(&gql).send().await?;
+    check_response_error(&gql).await?;
+    let gql: Value = gql.json().await?;
+    let list = get_value_from_vec(gql, &["data", "rewardCampaignsAvailableToUser"])?;
+    let mut ids = Vec::new();
+    if let Some(arr) = list.as_array() {
+        for c in arr {
+            if let Some(id) = c.get("id").and_then(|x| x.as_str()) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    Ok(ids)
+}
+
 /// 新版掉宝页「所有活动」里的奖励活动（订阅奖励 / 合集 / 每日观看奖励等）。
 /// 使用当前 ViewerDropsDashboard 持久化查询 hash 并带 fetchRewardCampaigns: true。
 pub async fn reward_campaigns (client: &Client) -> Result<Vec<RewardCampaign>, TwitchError> {
