@@ -441,7 +441,7 @@ def _gql_post(account, entry, body, timeout=30):
 # 不像 ViewerDropsDashboard.rewardCampaignsAvailableToUser 只返回当前账号可领的 9 个子集。
 ALL_CAMPAIGNS_OP = "NewAllCampaignsPage"
 ALL_CAMPAIGNS_QUERY = (
-    "query NewAllCampaignsPage{dropsCampaigns(includeUpcoming:true){id name brandName status startAt endAt "
+    "query NewAllCampaignsPage{dropsCampaigns(includeUpcoming:true){id name brandName description status startAt endAt "
     "game{id displayName boxArtURL(width:144,height:192) viewersCount} "
     "rewardGroups{id progressCriteria{categories{id displayName} requirementType requirements{minutesWatched subs}} "
     "rewards{id name thumbnailURL distributionType}}}}"
@@ -549,7 +549,7 @@ def _reward_from_all(c):
         "status": "EXPIRED" if (end and _iso_now_after(end)) else "ACTIVE",
         "startAt": start, "endAt": end,
         "detailsURL": "", "externalURL": "", "owner": c.get("brandName") or "",
-        "isSitewide": False, "summary": "", "instructions": "",
+        "isSitewide": False, "summary": c.get("description") or "", "instructions": "",
         "unlock": {"minutes": umin, "subs": usub}, "groups": groups,
     }
 
@@ -1112,11 +1112,11 @@ input[type=text]::placeholder,textarea::placeholder{color:var(--mute)}
 .wp-chip{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:2px;min-width:0}
 .wp-chip .k{font-size:11px;color:var(--dim)}
 .wp-chip .v{font-size:15px;font-weight:700;color:var(--txt);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.wp-row{display:grid;grid-template-columns:minmax(140px,1.15fr) minmax(120px,1.7fr) 78px;gap:12px;align-items:center;padding:11px 4px;border-bottom:1px solid var(--line)}
+.wp-row{display:grid;grid-template-columns:minmax(150px,1.2fr) minmax(120px,1.6fr) 92px;gap:12px;align-items:center;padding:11px 4px;border-bottom:1px solid var(--line)}
 .wp-row:last-child{border-bottom:0}
 .wp-name{min-width:0}
 .wp-name b{display:block;font-size:13.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.wp-name span{font-size:11px;color:var(--dim)}
+.wp-name span{display:block;font-size:11px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .wp-mid{min-width:0}
 .wp-bar{height:8px;border-radius:99px;background:rgba(255,255,255,.08);overflow:hidden}
 .wp-bar i{display:block;height:100%;border-radius:99px;background:var(--grad);transition:width .4s}
@@ -1126,6 +1126,7 @@ input[type=text]::placeholder,textarea::placeholder{color:var(--mute)}
 .wp-pill.on{color:#c7f9e5;border-color:rgba(52,211,153,.5);background:rgba(52,211,153,.12)}
 .wp-pill.ready{color:#ffe7a3;border-color:rgba(251,191,36,.55);background:rgba(251,191,36,.14)}
 .wp-pill.done{color:var(--mute)}
+.wp-pill.off{color:#cbd5e1;border-color:var(--line2);background:rgba(255,255,255,.05)}
 .wp-empty{padding:26px 8px;text-align:center;color:var(--dim);font-size:13px}
 .wp-empty b{display:block;color:var(--txt);font-size:14px;margin-bottom:4px}
 
@@ -1972,17 +1973,19 @@ function renderWatch(){
   for (const g of groups) {
     const key = g.id || g.name;
     let e = map.get(key);
-    if (!e) { e = { id: key, name: g.name || '', game: g.game || '', need: 0, cur: 0, status: '', grants: 0, repeat: 1, done: false }; map.set(key, e); }
+    if (!e) { e = { id: key, name: g.name || '', game: g.game || '', need: 0, cur: 0, status: '', grants: 0, repeat: 1, done: false, summary: '', hasLive: false }; map.set(key, e); }
     e.need = Math.max(e.need, g.need || 0);
     e.cur = Math.max(e.cur, g.cur || 0);
     e.grants = Math.max(e.grants, g.grants || 0);
     e.repeat = Math.max(e.repeat, g.repeat || 1);
+    if (g.summary) e.summary = g.summary;
+    e.hasLive = e.hasLive || !!g.has_live;
     const s = String(g.status || '').toUpperCase();
     if (s) e.status = s;
     if (s === 'CLAIMED' || s === 'FULFILLED' || s === 'COMPLETED') e.done = true;
   }
   const list = [...map.values()].sort((a, b) => (b.game === 'Minecraft') - (a.game === 'Minecraft') || (a.game ? 0 : 1) - (b.game ? 0 : 1));
-  $('wpNow').textContent = st.watching || '—';
+  $('wpNow').textContent = st.watching || (st.needing ? '等主播开播…' : '—');
   $('wpAccts').textContent = (st.accounts != null ? st.accounts : '—') + (d.running ? '' : '（未运行）');
   $('wpNeed').textContent = st.needing != null ? st.needing : '—';
   $('wpReady').textContent = st.ready != null ? st.ready : '—';
@@ -2002,9 +2005,11 @@ function renderWatch(){
     let pill = '观看中', cls = 'on';
     if (e.done) { pill = '已领取'; cls = 'done'; }
     else if (need > 0 && cur >= need) { pill = '待领取'; cls = 'ready'; }
-    const sub = [e.game || '奖励活动', e.repeat > 1 ? ('可重复 ' + e.repeat + ' 次') : ''].filter(Boolean).join(' · ');
+    else if (e.hasLive === false) { pill = '等主播开播'; cls = 'off'; }
+    const req = (e.summary || '').trim().replace(/^While supplies last!\s*/i, '');
+    const sub = [e.game || '奖励活动', e.repeat > 1 ? ('可重复 ' + e.repeat + ' 次') : '', req].filter(Boolean).join(' · ');
     return '<div class="wp-row' + (e.done ? ' done' : '') + '">' +
-      '<div class="wp-name"><b>' + esc(e.name) + '</b><span>' + esc(sub) + '</span></div>' +
+      '<div class="wp-name" title="' + esc(req) + '"><b>' + esc(e.name) + '</b><span>' + esc(sub) + '</span></div>' +
       '<div class="wp-mid"><div class="wp-bar"><i style="width:' + pct + '%"></i></div>' +
       '<div class="wp-time"><span>' + esc(cur + ' / ' + need + ' 分钟') + '</span><span>' + (e.grants ? ('已领 ' + e.grants + ' 次') : '') + '</span></div></div>' +
       '<div><div class="wp-pill ' + cls + '">' + pill + '</div></div>' +

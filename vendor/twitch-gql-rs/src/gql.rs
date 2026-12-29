@@ -353,7 +353,7 @@ pub async fn reward_campaigns (client: &Client) -> Result<Vec<RewardCampaign>, T
     // 官网「所有活动」页的真实查询 NewAllCampaignsPage：rewardCampaignsAvailableToUser 只是
     // 当前账号/地区可领的子集（7 个 Minecraft 奖励活动只返回 4 个），dropsCampaigns 全量里
     // 按 distributionType=CODE 补齐兑换码型奖励活动（Minecraft 7 个、Fallout 等）。
-    const ALL_CAMPAIGNS_QUERY: &str = "query NewAllCampaignsPage{dropsCampaigns(includeUpcoming:true){id name brandName status startAt endAt game{id displayName boxArtURL(width:144,height:192) viewersCount} rewardGroups{id progressCriteria{categories{id displayName} requirementType requirements{minutesWatched subs}} rewards{id name thumbnailURL distributionType}}}}";
+    const ALL_CAMPAIGNS_QUERY: &str = "query NewAllCampaignsPage{dropsCampaigns(includeUpcoming:true){id name brandName description status startAt endAt game{id displayName boxArtURL(width:144,height:192) viewersCount} rewardGroups{id progressCriteria{categories{id displayName} requirementType requirements{minutesWatched subs}} rewards{id name thumbnailURL distributionType}}}}";
     if let Ok(resp) = client
         .post(gql_url())
         .json(&GQLOperation::new("NewAllCampaignsPage")._with_query(ALL_CAMPAIGNS_QUERY).with_variables(json!({})))
@@ -430,7 +430,7 @@ pub async fn reward_campaigns (client: &Client) -> Result<Vec<RewardCampaign>, T
                             startsAt: starts,
                             endsAt: ends,
                             status: "ACTIVE".to_string(),
-                            summary: String::new(),
+                            summary: c.get("description").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                             isSitewide: false,
                             game,
                             unlockRequirements: Some(RewardUnlockRequirements {

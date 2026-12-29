@@ -1114,6 +1114,9 @@ async fn reward_watch_scheduler(
     let mut consumed: HashMap<String, Instant> = HashMap::new();
     let mut claim_attempt_at: HashMap<String, Instant> = HashMap::new();
     let mut target_checked = Instant::now() - Duration::from_secs(60);
+    // 每个待推进活动当前是否有开播的参与频道（主播是否上线），每 60s 刷新，写入状态文件供 UI 展示
+    let mut live_ok: HashMap<String, bool> = HashMap::new();
+    let mut live_checked = Instant::now() - Duration::from_secs(3600);
 
     loop {
         sleep(Duration::from_secs(15)).await;
@@ -1200,6 +1203,8 @@ async fn reward_watch_scheduler(
                     "status": status, "cur": cur, "need": minutes, "grants": grants,
                     "repeat": repeat_times, "repeat_need_all": need_all,
                     "game": campaign_games.get(&prog.id).cloned().unwrap_or_default(),
+                    "summary": c.summary,
+                    "has_live": *live_ok.get(&prog.id).unwrap_or(&false),
                     "ends_at": c.endsAt,
                 }));
                 if matches!(status.as_str(), "EXPIRED" | "EXPIRED_FOR_ALL") {
@@ -1232,6 +1237,14 @@ async fn reward_watch_scheduler(
             }
             if need_this {
                 needing.push(prog.id.clone());
+            }
+        }
+        // 刷新「待推进活动是否有在播参与频道」（06b 主播在线检测；每 60s 一次，每活动 1 个 GQL 请求）
+        if live_checked.elapsed() >= Duration::from_secs(60) {
+            live_checked = Instant::now();
+            for cid in needing.iter() {
+                let has = matches!(client.get_reward_participating_channels(cid, 1).await, Ok(v) if !v.is_empty());
+                live_ok.insert(cid.clone(), has);
             }
         }
         // 落盘观看进度状态（Web UI 读取显示）：仅记录需要 WATCH 分钟数的奖励组
