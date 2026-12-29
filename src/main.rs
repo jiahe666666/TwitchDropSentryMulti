@@ -1203,6 +1203,8 @@ async fn reward_watch_scheduler(
     let mut last_restart_try = Instant::now() - Duration::from_secs(300);
     let mut claim_attempt_at: HashMap<String, Instant> = HashMap::new();
     let mut target_checked = Instant::now() - Duration::from_secs(60);
+    // 让位抢占最小间隔：防止候选获取异常时反复换台空耗
+    let mut last_preempt_at: Option<Instant> = None;
     // 每个待推进活动当前是否有开播的参与频道（主播是否上线），每 60s 刷新，写入状态文件供 UI 展示
     let mut live_ok: HashMap<String, bool> = HashMap::new();
     let mut live_checked = Instant::now() - Duration::from_secs(3600);
@@ -1352,7 +1354,12 @@ async fn reward_watch_scheduler(
         if live_checked.elapsed() >= Duration::from_secs(60) {
             live_checked = Instant::now();
             for cid in needing.iter() {
-                let has = matches!(client.get_reward_participating_channels(cid, 1).await, Ok(v) if !v.is_empty());
+                // 只看参与频道里是否真的有在播的 stream；指定主播离线时
+                // dropsCampaignParticipatingChannels 仍会返回频道条目（stream=null），不能只看列表非空
+                let has = match client.get_reward_participating_channels(cid, 15).await {
+                    Ok(v) => v.iter().any(|p| p.stream.is_some()),
+                    Err(_) => false,
+                };
                 live_ok.insert(cid.clone(), has);
             }
         }
@@ -1436,10 +1443,16 @@ async fn reward_watch_scheduler(
                     .iter()
                     .all(|c| low_priority_campaigns.contains(c))
                     && !target_campaigns.is_empty()
+                    && last_preempt_at
+                        .map(|t| t.elapsed() >= Duration::from_secs(120))
+                        .unwrap_or(true)
                     && needing.iter().any(|c| {
                         !low_priority_campaigns.contains(c)
                             && *live_ok.get(c).unwrap_or(&false)
                     });
+                if higher_priority_live {
+                    last_preempt_at = Some(Instant::now());
+                }
                 if offline || hls_bad || higher_priority_live {
                     info!(
                         "新版奖励活动频道 {} {}，释放并切换下一个",
