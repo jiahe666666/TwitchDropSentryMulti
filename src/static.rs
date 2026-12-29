@@ -25,6 +25,9 @@ pub struct AppState {
     pub reward_notify: Notify,
     /// 频道直播信息短缓存（同一频道所有账号共享，避免几百个账号同时 get_stream_info 打爆桥接器）
     pub stream_info_cache: Mutex<HashMap<String, (Instant, Option<(String, String, String)>)>>,
+    /// 最近一次 HLS 观看模拟成功/失败时间（按 channel_login）：识别 HLS 持续失败的频道并及时切换
+    pub hls_ok_at: Mutex<HashMap<String, Instant>>,
+    pub hls_fail_at: Mutex<HashMap<String, Instant>>,
     pub cache_path: std::sync::OnceLock<PathBuf>,
 }
 

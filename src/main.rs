@@ -647,8 +647,12 @@ async fn watch_sync (clients: Vec<Arc<TwitchClient>>, rx: tokio::sync::watch::Re
                         client.send_watch_hls_cached(&watching.channel_login, &mut hls_cache).await
                     };
                     match hls_res {
-                        Ok(_) => { last_hls_ok = Some(Instant::now()); }
+                        Ok(_) => {
+                            last_hls_ok = Some(Instant::now());
+                            state.hls_ok_at.lock().await.insert(watching.channel_login.clone(), Instant::now());
+                        }
                         Err(e) => {
+                            state.hls_fail_at.lock().await.insert(watching.channel_login.clone(), Instant::now());
                             // 32 个账号的 HLS tick 可能同时失败，全局每 5 分钟只打一条 WARN
                             static LAST_HLS_WARN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                             let now_s = std::time::SystemTime::now()
@@ -1097,6 +1101,84 @@ async fn claim_reward_groups(
     }
 }
 
+/// 统计 `integrity.json` 中 workTime 落在最近 `within_ms` 内的新签账号数量。
+/// 文本格式形如 `\"workTime\":1798539274738`，直接按文本扫描避免解析几十 MB JSON。
+fn fresh_account_supply(within_ms: i64) -> usize {
+    let path = std::env::var("KSD_INTEGRITY_FILE").unwrap_or_else(|_| "data/integrity.json".to_string());
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let bytes = raw.as_bytes();
+    let needle = b"workTime";
+    let mut i = 0usize;
+    let mut count = 0usize;
+    while i + needle.len() < bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let mut j = i + needle.len();
+            while j < bytes.len() && !bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let mut k = j;
+            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                k += 1;
+            }
+            if k > j {
+                if let Ok(wt) = raw[j..k].parse::<i64>() {
+                    let age = now - wt;
+                    if age <= within_ms && age >= -600_000 {
+                        count += 1;
+                    }
+                }
+                i = k;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    count
+}
+
+/// 账号签名（Client-Integrity）过期后所有 GQL 进度/领取都会返回 null：
+/// 若近期有足够多新签账号（生产链持续产出），则拉起新进程重新加载最新账号池并退出本进程。
+/// 返回 true 表示已成功拉起新进程（调用方应退出）；冷却期内/新账号不足返回 false。
+fn auto_refresh_restart_if_ready(reason: &str) -> bool {
+    let marker = Path::new("data/.miner_auto_restart");
+    if let Ok(md) = std::fs::metadata(marker) {
+        if let Ok(mt) = md.modified() {
+            if std::time::SystemTime::now().duration_since(mt).map(|d| d.as_secs() < 600).unwrap_or(false) {
+                return false;
+            }
+        }
+    }
+    let fresh = fresh_account_supply(50 * 60 * 1000);
+    if fresh < 16 {
+        warn!("账号池需要刷新（{reason}），但 50 分钟内新签账号仅 {fresh} 个，暂不重启");
+        return false;
+    }
+    let _ = std::fs::create_dir_all("data");
+    let _ = std::fs::write(marker, chrono::Local::now().to_rfc3339());
+    let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("twitchdrops_miner.exe"));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match std::process::Command::new(&exe)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+    {
+        Ok(child) => {
+            info!("{reason}：近 50 分钟新签账号 {fresh} 个，已启动新进程 PID={} 重新加载账号池，旧进程退出", child.id());
+            true
+        }
+        Err(e) => {
+            error!("刷新账号池失败：无法启动新进程：{e}");
+            false
+        }
+    }
+}
+
 async fn reward_watch_scheduler(
     client: Arc<TwitchClient>,
     mut watch_rx: tokio::sync::watch::Receiver<Option<Channel>>,
@@ -1112,6 +1194,10 @@ async fn reward_watch_scheduler(
     let mut target: Option<Channel> = None;
     let mut target_campaigns: HashSet<String> = HashSet::new();
     let mut consumed: HashMap<String, Instant> = HashMap::new();
+    // HLS 持续失败的频道在一段时间内不再选为目标
+    let mut bad_until: HashMap<String, Instant> = HashMap::new();
+    let mut consec_progress_fail: u32 = 0;
+    let mut last_restart_try = Instant::now() - Duration::from_secs(300);
     let mut claim_attempt_at: HashMap<String, Instant> = HashMap::new();
     let mut target_checked = Instant::now() - Duration::from_secs(60);
     // 每个待推进活动当前是否有开播的参与频道（主播是否上线），每 60s 刷新，写入状态文件供 UI 展示
@@ -1167,12 +1253,14 @@ async fn reward_watch_scheduler(
         let mut ready: Vec<(String, String, String, Vec<(String, String)>)> = Vec::new();
         let mut claimed_groups: Vec<(String, String, String, Vec<(String, String)>)> = Vec::new();
         let mut progress_failed = false;
+        let mut progress_err_count: usize = 0;
         let mut watch_groups: Vec<serde_json::Value> = Vec::new();
         for c in &campaigns {
             let prog = match client.get_reward_campaign_progress(&c.id).await {
                 Ok(p) => p,
                 Err(e) => {
                     progress_failed = true;
+                    progress_err_count += 1;
                     debug!("奖励活动 {}（{}）进度查询失败：{e}", c.name, c.id);
                     continue;
                 }
@@ -1237,6 +1325,20 @@ async fn reward_watch_scheduler(
             }
             if need_this {
                 needing.push(prog.id.clone());
+            }
+        }
+        // 全部活动进度查询连续失败（约 45s）：通常是主账号的 Client-Integrity 签名已过期，
+        // 加载生产链新签的账号池（自重启）恢复进度查询与领取。
+        if !campaigns.is_empty() && progress_err_count >= campaigns.len() {
+            consec_progress_fail += 1;
+        } else {
+            consec_progress_fail = 0;
+        }
+        if consec_progress_fail >= 3 && last_restart_try.elapsed() >= Duration::from_secs(60) {
+            last_restart_try = Instant::now();
+            if auto_refresh_restart_if_ready("奖励进度连续查询失败（账号签名可能已过期）") {
+                sleep(Duration::from_millis(300)).await;
+                std::process::exit(0);
             }
         }
         // 刷新「待推进活动是否有在播参与频道」（06b 主播在线检测；每 60s 一次，每活动 1 个 GQL 请求）
@@ -1311,10 +1413,30 @@ async fn reward_watch_scheduler(
             } else if target_checked.elapsed() >= Duration::from_secs(30) {
                 target_checked = Instant::now();
                 let offline = matches!(client.get_stream_info(&t.channel_login).await, Ok(info) if info.stream.is_none());
-                if offline {
-                    info!("新版奖励活动频道 {} 已下播，释放并切换下一个", t.channel_login);
+                // HLS 播放列表持续失败（如 404，频道虽显示在线但实际看不了）也视为不可用，换下一个频道
+                let hls_bad = {
+                    let fail = state.hls_fail_at.lock().await.get(&t.channel_login).copied();
+                    let last_ok = state.hls_ok_at.lock().await.get(&t.channel_login).copied();
+                    match fail {
+                        Some(f) if f.elapsed() < Duration::from_secs(60) => match last_ok {
+                            Some(o) => o.elapsed() > Duration::from_secs(150),
+                            None => true,
+                        },
+                        _ => false,
+                    }
+                };
+                if offline || hls_bad {
+                    info!(
+                        "新版奖励活动频道 {} {}，释放并切换下一个",
+                        t.channel_login,
+                        if offline { "已下播" } else { "HLS 观看持续失败" }
+                    );
                     release_reward_channel(&state, t).await;
                     consumed.insert(t.channel_id.clone(), Instant::now());
+                    if hls_bad && !offline {
+                        // 暂时屏蔽 15 分钟，避免又选回同一个看不了的频道
+                        bad_until.insert(t.channel_id.clone(), Instant::now() + Duration::from_secs(900));
+                    }
                     target = None;
                     target_campaigns.clear();
                     notify.notify_one();
@@ -1360,7 +1482,10 @@ async fn reward_watch_scheduler(
             };
             let best = candidates
                 .into_iter()
-                .filter(|(id, _)| consumed.get(id).map(|t| t.elapsed() > Duration::from_secs(180)).unwrap_or(true))
+                .filter(|(id, _)| {
+                    consumed.get(id).map(|t| t.elapsed() > Duration::from_secs(180)).unwrap_or(true)
+                        && bad_until.get(id).map(|t| Instant::now() >= *t).unwrap_or(true)
+                })
                 .max_by_key(|(_, (_, cnt, viewers, cset))| {
                     let best_rank = cset.iter().map(game_rank).min().unwrap_or(u32::MAX / 2);
                     (u32::MAX - best_rank, *cnt, *viewers)
