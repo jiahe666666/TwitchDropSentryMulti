@@ -970,6 +970,28 @@ async fn release_reward_channel(state: &Arc<AppState>, ch: &Channel) {
     state.channel_pool.lock().await.remove(ch);
 }
 
+// 已写入 rewards_codes.jsonl 的 (account, campaign_id, reward_id)：防止达标取码重复追加。
+static CODE_SEEN: std::sync::OnceLock<tokio::sync::Mutex<HashSet<(String, String, String)>>> = std::sync::OnceLock::new();
+
+fn code_seen_set() -> &'static tokio::sync::Mutex<HashSet<(String, String, String)>> {
+    CODE_SEEN.get_or_init(|| {
+        let mut set = HashSet::new();
+        if let Ok(txt) = std::fs::read_to_string("rewards_codes.jsonl") {
+            for line in txt.lines() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    let acc = v.get("account").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let cid = v.get("campaign_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let rid = v.get("reward_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    if !acc.is_empty() && !cid.is_empty() && !rid.is_empty() {
+                        set.insert((acc, cid, rid));
+                    }
+                }
+            }
+        }
+        tokio::sync::Mutex::new(set)
+    })
+}
+
 async fn claim_reward_groups(
     clients: Vec<Arc<TwitchClient>>,
     campaign_id: String,
@@ -1018,7 +1040,12 @@ async fn claim_reward_groups(
                             "code_clean": clean,
                             "expires_at": code.expiresAt,
                         }).to_string();
-                        lines.push(line);
+                        // 去重：同一账号/活动/奖励只写一次
+                        let key = (login.clone(), cid.clone(), rid.clone());
+                        let fresh = { code_seen_set().lock().await.insert(key) };
+                        if fresh {
+                            lines.push(line);
+                        }
                     }
                     Ok(None) => {
                         debug!("奖励「{rname}」({rid}) 暂无兑换码（可能为直发/账号绑定奖励）");
@@ -1057,6 +1084,8 @@ async fn claim_reward_groups(
         } else {
             info!("已写入 {} 条兑换码到 {path}", code_lines.len());
         }
+    } else {
+        debug!("奖励组「{group_name}」本轮没有新兑换码（{ok} 个账号均已记录或尚无码）");
     }
     if fail > 0 {
         warn!(
@@ -1133,7 +1162,9 @@ async fn reward_watch_scheduler(
         // 1) 查询每个活动进度，归类「需要继续观看」与「奖励可领取」
         let mut needing: Vec<String> = Vec::new();
         let mut ready: Vec<(String, String, String, Vec<(String, String)>)> = Vec::new();
+        let mut claimed_groups: Vec<(String, String, String, Vec<(String, String)>)> = Vec::new();
         let mut progress_failed = false;
+        let mut watch_groups: Vec<serde_json::Value> = Vec::new();
         for c in &campaigns {
             let prog = match client.get_reward_campaign_progress(&c.id).await {
                 Ok(p) => p,
@@ -1155,14 +1186,36 @@ async fn reward_watch_scheduler(
                 }
                 let selfe = g.self_edge.as_ref();
                 let status = selfe.map(|s| s.status.to_uppercase()).unwrap_or_default();
-                if matches!(status.as_str(), "CLAIMED" | "FULFILLED" | "COMPLETED" | "EXPIRED" | "EXPIRED_FOR_ALL") {
-                    continue;
-                }
                 let cur = selfe.and_then(|s| s.currentMinutesWatched).unwrap_or(0);
                 let grants = selfe.and_then(|s| s.grantCount).unwrap_or(0);
                 let rep = pc.repeatableConfig.as_ref();
                 let repeat_times = rep.map(|r| r.repeatableTimes).unwrap_or(1);
                 let need_all = rep.map(|r| r.shouldCompleteAllRepeatsToEarn).unwrap_or(false);
+                debug!(
+                    "奖励进度 {}（{}）组 {}: cur={}/{} status={:?} grants={} repeat={} need_all={}",
+                    prog.name, prog.id, g.id, cur, minutes, status, grants, repeat_times, need_all
+                );
+                watch_groups.push(serde_json::json!({
+                    "id": prog.id, "name": prog.name, "group_id": g.id, "group_name": g.name,
+                    "status": status, "cur": cur, "need": minutes, "grants": grants,
+                    "repeat": repeat_times, "repeat_need_all": need_all,
+                    "game": campaign_games.get(&prog.id).cloned().unwrap_or_default(),
+                    "ends_at": c.endsAt,
+                }));
+                if matches!(status.as_str(), "EXPIRED" | "EXPIRED_FOR_ALL") {
+                    continue;
+                }
+                if matches!(status.as_str(), "CLAIMED" | "FULFILLED" | "COMPLETED") {
+                    // 达标后 Twitch 会自动把奖励标成已领（CLAIMED），并不会经过「待领取」状态；
+                    // 此时仍需为账号取回兑换码（claim_reward_groups 内 claim_drop 已领视为成功）。
+                    if g.rewards.iter().any(|r| r.distributionType.eq_ignore_ascii_case("CODE")) {
+                        let rw: Vec<(String, String)> = g.rewards.iter()
+                            .map(|r| (r.id.clone(), r.name.clone()))
+                            .collect();
+                        claimed_groups.push((prog.id.clone(), g.id.clone(), g.name.clone(), rw));
+                    }
+                    continue;
+                }
                 let reward_items: Vec<(String, String)> = g.rewards.iter()
                     .map(|r| (r.id.clone(), r.name.clone()))
                     .collect();
@@ -1181,6 +1234,22 @@ async fn reward_watch_scheduler(
                 needing.push(prog.id.clone());
             }
         }
+        // 落盘观看进度状态（Web UI 读取显示）：仅记录需要 WATCH 分钟数的奖励组
+        {
+            let doc = serde_json::json!({
+                "updated_at": chrono::Local::now().to_rfc3339(),
+                "watching": target.as_ref().map(|t| t.channel_login.clone()).unwrap_or_default(),
+                "watching_campaigns": target_campaigns.iter().cloned().collect::<Vec<_>>(),
+                "accounts": claim_clients.len(),
+                "needing": needing.len(),
+                "ready": ready.len(),
+                "progress_failed": progress_failed,
+                "groups": watch_groups,
+            });
+            if let Ok(s) = serde_json::to_string(&doc) {
+                let _ = tokio::fs::write("data/reward_status.json", s).await;
+            }
+        }
 
         // 2) 领取已满足条件的奖励组（给全部已加载账号）
         if !ready.is_empty() {
@@ -1192,6 +1261,20 @@ async fn reward_watch_scheduler(
                 claim_attempt_at.insert(key, Instant::now());
                 if !claim_clients.is_empty() {
                     info!("奖励组「{gname}」满足条件，开始为 {} 个账号领取……", claim_clients.len());
+                    tokio::spawn(claim_reward_groups(claim_clients.clone(), cid, gid, gname, rewards));
+                }
+            }
+        }
+        // 2b) 已达标但被 Twitch 自动标为 CLAIMED 的兑换码奖励组：直接取回兑换码（10 分钟节流）
+        if !claimed_groups.is_empty() {
+            for (cid, gid, gname, rewards) in claimed_groups {
+                let key = format!("c:{cid}#{gid}");
+                if claim_attempt_at.get(&key).map(|t| t.elapsed() < Duration::from_secs(600)).unwrap_or(false) {
+                    continue;
+                }
+                claim_attempt_at.insert(key, Instant::now());
+                if !claim_clients.is_empty() {
+                    info!("奖励组「{gname}」已达标，开始为 {} 个账号取回兑换码……", claim_clients.len());
                     tokio::spawn(claim_reward_groups(claim_clients.clone(), cid, gid, gname, rewards));
                 }
             }

@@ -255,6 +255,24 @@ def codes_count():
         return 0
 
 
+def watch_payload():
+    """矿机新版奖励活动观看进度（读 data/reward_status.json，由 reward_watch_scheduler 每 15s 落盘）。"""
+    p = DATA / "reward_status.json"
+    st = read_json(p, {})
+    mtime = 0
+    try:
+        mtime = p.stat().st_mtime
+    except Exception:
+        pass
+    try:
+        running = bool(miner_pid())
+    except Exception:
+        running = False
+    return {"ok": True, "running": running, "mtime": mtime,
+            "age_s": (time.time() - mtime) if mtime else -1,
+            "status": st if isinstance(st, dict) else {}}
+
+
 def rewards_payload():
     """已刷到的兑换码汇总 + Minecraft 活动清单 + 最近刷取动态（纯本地读取，不查 GQL）。"""
     rows = _load_code_rows()
@@ -1089,6 +1107,28 @@ input[type=text]::placeholder,textarea::placeholder{color:var(--mute)}
 .m-loading{padding:26px 24px;display:flex;flex-direction:column;gap:10px}
 .m-loading .skel{height:58px;border-radius:13px}
 
+/* ---------- 奖励活动观看进度 ---------- */
+.wp-head{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.wp-chip{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:2px;min-width:0}
+.wp-chip .k{font-size:11px;color:var(--dim)}
+.wp-chip .v{font-size:15px;font-weight:700;color:var(--txt);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wp-row{display:grid;grid-template-columns:minmax(140px,1.15fr) minmax(120px,1.7fr) 78px;gap:12px;align-items:center;padding:11px 4px;border-bottom:1px solid var(--line)}
+.wp-row:last-child{border-bottom:0}
+.wp-name{min-width:0}
+.wp-name b{display:block;font-size:13.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wp-name span{font-size:11px;color:var(--dim)}
+.wp-mid{min-width:0}
+.wp-bar{height:8px;border-radius:99px;background:rgba(255,255,255,.08);overflow:hidden}
+.wp-bar i{display:block;height:100%;border-radius:99px;background:var(--grad);transition:width .4s}
+.wp-row.done .wp-bar i{background:var(--ok)}
+.wp-time{font-size:11.5px;color:var(--dim);margin-top:4px;font-variant-numeric:tabular-nums;display:flex;justify-content:space-between;gap:8px}
+.wp-pill{font-size:11px;font-weight:700;text-align:center;padding:5px 8px;border-radius:99px;border:1px solid var(--line2);color:var(--dim);white-space:nowrap}
+.wp-pill.on{color:#c7f9e5;border-color:rgba(52,211,153,.5);background:rgba(52,211,153,.12)}
+.wp-pill.ready{color:#ffe7a3;border-color:rgba(251,191,36,.55);background:rgba(251,191,36,.14)}
+.wp-pill.done{color:var(--mute)}
+.wp-empty{padding:26px 8px;text-align:center;color:var(--dim);font-size:13px}
+.wp-empty b{display:block;color:var(--txt);font-size:14px;margin-bottom:4px}
+
 .toast{position:fixed;left:50%;bottom:26px;z-index:80;transform:translate(-50%,16px);background:#1b2033;border:1px solid var(--line2);color:var(--txt);padding:9px 16px;border-radius:11px;font-size:13px;font-weight:500;box-shadow:0 16px 40px rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:.22s}
 .toast.show{opacity:1;transform:translate(-50%,0)}
 .toast.err{border-color:rgba(251,113,133,.5);color:#fecdd3}
@@ -1142,6 +1182,7 @@ input[type=text]::placeholder,textarea::placeholder{color:var(--mute)}
   <nav class="tabs">
     <button class="tab active" data-tab="drops"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 12 20 22 4 22 4 12"/><rect x="2" y="7" width="20" height="5"/><line x1="12" y1="22" x2="12" y2="7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg>掉宝活动<span class="cnt" id="tabDropCnt">–</span></button>
     <button class="tab" data-tab="rewards"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13"/><path d="M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7"/><path d="M7.5 8a2.5 2.5 0 0 1 0-5C11 3 12 8 12 8s1-5 4.5-5a2.5 2.5 0 0 1 0 5"/></svg>兑换码<span class="cnt" id="tabRewardCnt">–</span></button>
+    <button class="tab" data-tab="watch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>观看进度<span class="cnt" id="tabWatchCnt">–</span></button>
     <button class="tab" data-tab="games"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="12" x2="10" y2="12"/><line x1="8" y1="10" x2="8" y2="14"/><circle cx="15" cy="13" r="1"/><circle cx="18" cy="11" r="1"/><path d="M17.3 5H6.7a4 4 0 0 0-4 3.6L2 14a4 4 0 0 0 4 4h.5l1.5-2h8l1.5 2h.5a4 4 0 0 0 4-4l-.7-5.4A4 4 0 0 0 17.3 5z"/></svg>挂机设置</button>
     <button class="tab" data-tab="logs"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>日志与设置</button>
   </nav>
@@ -1213,6 +1254,23 @@ input[type=text]::placeholder,textarea::placeholder{color:var(--mute)}
       <div class="card-head"><div><div class="card-title">已获取兑换码</div><div class="card-sub">来自 rewards_codes.jsonl · 每个码与对应账号绑定</div></div>
       <div class="row"><span class="count-badge" id="rwCodesCount">0 条</span><button class="btn sm" id="btnCopyAllCodes">复制全部兑换码</button></div></div>
       <div class="code-wrap" id="rwCodes"></div>
+    </div>
+  </section>
+
+  <section class="panel hidden" id="panel-watch">
+    <div class="wp-head">
+      <div class="wp-chip"><span class="k">当前观看频道</span><span class="v" id="wpNow">—</span></div>
+      <div class="wp-chip"><span class="k">观看账号（HLS 模拟）</span><span class="v" id="wpAccts">—</span></div>
+      <div class="wp-chip"><span class="k">需继续推进</span><span class="v" id="wpNeed">—</span></div>
+      <div class="wp-chip"><span class="k">待领取</span><span class="v" id="wpReady">—</span></div>
+      <div class="wp-chip"><span class="k">状态更新</span><span class="v" id="wpUpd">—</span></div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <div class="card-head">
+        <div><div class="card-title">奖励活动观看进度</div><div class="card-sub">主账号观看分钟数 · 达标（15 分钟）后自动为前 64 个账号领取并写入兑换码</div></div>
+        <span class="count-badge" id="wpCount">0 个</span>
+      </div>
+      <div id="wpList"></div>
     </div>
   </section>
 </main>
@@ -1900,12 +1958,67 @@ $('btnCopyAllCodes').onclick = () => {
 };
 $('btnRewards').onclick = () => { refreshRewards(); toast('已刷新刷取/兑换码数据'); };
 
+/* ---------------- 奖励活动观看进度 ---------------- */
+let watchData = null;
+async function refreshWatch(){
+  try { watchData = await (await fetch('/api/watch')).json(); } catch (e) { watchData = null; }
+  renderWatch();
+}
+function renderWatch(){
+  const d = watchData || {};
+  const st = d.status || {};
+  const groups = st.groups || [];
+  const map = new Map();
+  for (const g of groups) {
+    const key = g.id || g.name;
+    let e = map.get(key);
+    if (!e) { e = { id: key, name: g.name || '', game: g.game || '', need: 0, cur: 0, status: '', grants: 0, repeat: 1, done: false }; map.set(key, e); }
+    e.need = Math.max(e.need, g.need || 0);
+    e.cur = Math.max(e.cur, g.cur || 0);
+    e.grants = Math.max(e.grants, g.grants || 0);
+    e.repeat = Math.max(e.repeat, g.repeat || 1);
+    const s = String(g.status || '').toUpperCase();
+    if (s) e.status = s;
+    if (s === 'CLAIMED' || s === 'FULFILLED' || s === 'COMPLETED') e.done = true;
+  }
+  const list = [...map.values()].sort((a, b) => (b.game === 'Minecraft') - (a.game === 'Minecraft') || (a.game ? 0 : 1) - (b.game ? 0 : 1));
+  $('wpNow').textContent = st.watching || '—';
+  $('wpAccts').textContent = (st.accounts != null ? st.accounts : '—') + (d.running ? '' : '（未运行）');
+  $('wpNeed').textContent = st.needing != null ? st.needing : '—';
+  $('wpReady').textContent = st.ready != null ? st.ready : '—';
+  $('wpUpd').textContent = d.mtime ? new Date(d.mtime * 1000).toLocaleTimeString() : '—';
+  $('tabWatchCnt').textContent = st.needing != null ? String(st.needing) : '–';
+  $('wpCount').textContent = list.length + ' 个';
+  const el = $('wpList');
+  if (!list.length) {
+    el.innerHTML = '<div class="wp-empty"><b>暂无观看进度数据</b>' +
+      (d.running ? '等待矿机完成一轮奖励进度查询（约 15 秒）…' : '挂机未运行；启动后这里会显示每个奖励活动的观看分钟数') + '</div>';
+    return;
+  }
+  el.innerHTML = list.map(e => {
+    const need = e.need || 0, cur = e.cur || 0;
+    const pct = need > 0 ? Math.min(100, Math.round(cur * 100 / need)) : 0;
+    const done = e.done || (need > 0 && cur >= need);
+    let pill = '观看中', cls = 'on';
+    if (e.done) { pill = '已领取'; cls = 'done'; }
+    else if (need > 0 && cur >= need) { pill = '待领取'; cls = 'ready'; }
+    const sub = [e.game || '奖励活动', e.repeat > 1 ? ('可重复 ' + e.repeat + ' 次') : ''].filter(Boolean).join(' · ');
+    return '<div class="wp-row' + (e.done ? ' done' : '') + '">' +
+      '<div class="wp-name"><b>' + esc(e.name) + '</b><span>' + esc(sub) + '</span></div>' +
+      '<div class="wp-mid"><div class="wp-bar"><i style="width:' + pct + '%"></i></div>' +
+      '<div class="wp-time"><span>' + esc(cur + ' / ' + need + ' 分钟') + '</span><span>' + (e.grants ? ('已领 ' + e.grants + ' 次') : '') + '</span></div></div>' +
+      '<div><div class="wp-pill ' + cls + '">' + pill + '</div></div>' +
+    '</div>';
+  }).join('');
+}
+
 /* ---------------- tabs ---------------- */
 function switchTab(name){
   document.querySelectorAll('.tab').forEach(x => x.classList.toggle('active', x.dataset.tab === name));
-  ['drops', 'rewards', 'games', 'logs'].forEach(n => $('panel-' + n).classList.toggle('hidden', n !== name));
+  ['drops', 'rewards', 'watch', 'games', 'logs'].forEach(n => $('panel-' + n).classList.toggle('hidden', n !== name));
   if (name === 'logs') refreshLog();
   if (name === 'rewards') refreshRewards();
+  if (name === 'watch') refreshWatch();
 }
 document.querySelectorAll('.tab').forEach(tb => { tb.onclick = () => switchTab(tb.dataset.tab); });
 
@@ -1946,12 +2059,13 @@ async function boot(){
   try {
     await loadState();
     const h0 = location.hash.replace(/^#/, '');
-    if (h0 === 'games' || h0 === 'logs' || h0 === 'rewards') { switchTab(h0); hashTabDone = true; }
+    if (h0 === 'games' || h0 === 'logs' || h0 === 'rewards' || h0 === 'watch') { switchTab(h0); hashTabDone = true; }
   } catch (e) {
     toast('连接本地服务失败: ' + e.message, true);
   }
   loadCampaigns(false);
   refreshRewards();
+  refreshWatch();
   refreshLog();
 
   let tick = 0;
@@ -1962,6 +2076,7 @@ async function boot(){
     const onLogs = !$('panel-logs').classList.contains('hidden');
     if (onLogs) refreshLog();
     if (tick % 2 === 0) refreshRewards();
+    refreshWatch();
     if (tick % 6 === 0) loadCampaigns(false);
   }, 15000);
 }
@@ -1997,6 +2112,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, campaigns_payload(force))
         if u.path == "/api/rewards":
             return self._send(200, rewards_payload())
+        if u.path == "/api/watch":
+            return self._send(200, watch_payload())
         m = re.match(r"^/api/campaign/([A-Za-z0-9\-]{1,64})$", u.path)
         if m:
             return self._send(200, detail_payload(m.group(1)))
