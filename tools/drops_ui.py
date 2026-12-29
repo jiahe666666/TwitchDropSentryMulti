@@ -1973,7 +1973,7 @@ function renderWatch(){
   for (const g of groups) {
     const key = g.id || g.name;
     let e = map.get(key);
-    if (!e) { e = { id: key, name: g.name || '', game: g.game || '', need: 0, cur: 0, status: '', grants: 0, repeat: 1, done: false, soldOut: false, summary: '', hasLive: false }; map.set(key, e); }
+    if (!e) { e = { id: key, name: g.name || '', game: g.game || '', need: 0, cur: 0, status: '', grants: 0, repeat: 1, done: false, summary: '', hasLive: false }; map.set(key, e); }
     e.need = Math.max(e.need, g.need || 0);
     e.cur = Math.max(e.cur, g.cur || 0);
     e.grants = Math.max(e.grants, g.grants || 0);
@@ -1982,7 +1982,6 @@ function renderWatch(){
     e.hasLive = e.hasLive || !!g.has_live;
     const s = String(g.status || '').toUpperCase();
     if (s) e.status = s;
-    if (s === 'SOLD_OUT') e.soldOut = true;
     if (s === 'CLAIMED' || s === 'FULFILLED' || s === 'COMPLETED') e.done = true;
   }
   const list = [...map.values()].sort((a, b) => (b.game === 'Minecraft') - (a.game === 'Minecraft') || (a.game ? 0 : 1) - (b.game ? 0 : 1));
@@ -2002,10 +2001,9 @@ function renderWatch(){
   el.innerHTML = list.map(e => {
     const need = e.need || 0, cur = e.cur || 0;
     const pct = need > 0 ? Math.min(100, Math.round(cur * 100 / need)) : 0;
-    const done = e.done || (!e.soldOut && need > 0 && cur >= need);
+    const done = e.done || (need > 0 && cur >= need);
     let pill = '观看中', cls = 'on';
     if (e.done) { pill = '已领取'; cls = 'done'; }
-    else if (e.soldOut) { pill = '已售罄'; cls = 'off'; }
     else if (need > 0 && cur >= need) { pill = '待领取'; cls = 'ready'; }
     else if (e.hasLive === false) { pill = '等主播开播'; cls = 'off'; }
     const req = (e.summary || '').trim().replace(/^While supplies last!\s*/i, '');

@@ -386,12 +386,6 @@ impl TwitchClient {
         Ok(list)
     }
 
-    /// 当前账号仍可领取的奖励活动 ID（限量活动售罄后从 rewardCampaignsAvailableToUser 消失）。
-    pub async fn get_available_reward_campaign_ids (&self) -> Result<Vec<String>, TwitchError> {
-        let ids = reward_campaigns_available(&self.client).await?;
-        Ok(ids)
-    }
-
     /// 单个奖励活动的解锁条件与当前账号进度。
     pub async fn get_reward_campaign_progress (&self, campaign_id: &str) -> Result<RewardCampaignProgress, TwitchError> {
         let p = reward_campaign_progress(&self.client, campaign_id).await?;

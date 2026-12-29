@@ -1205,31 +1205,12 @@ async fn reward_watch_scheduler(
     let mut target_checked = Instant::now() - Duration::from_secs(60);
     // 让位抢占最小间隔：防止候选获取异常时反复换台空耗
     let mut last_preempt_at: Option<Instant> = None;
-    // 当前账号仍「可领」的奖励活动（rewardCampaignsAvailableToUser）。限量活动（While supplies last）
-    // 库存耗尽后会被 Twitch 从该列表移除，但进度接口仍显示 ACTIVE / CLAIMABLE、claim 只返回
-    // ELIGIBLE_FOR_ALL 却发不出码。加载后可据此判定「已售罄」，停止无效观看与领取重试。
-    let mut available_ids: HashSet<String> = HashSet::new();
-    let mut available_loaded = false;
-    let mut available_at = Instant::now() - Duration::from_secs(3600);
     // 每个待推进活动当前是否有开播的参与频道（主播是否上线），每 60s 刷新，写入状态文件供 UI 展示
     let mut live_ok: HashMap<String, bool> = HashMap::new();
     let mut live_checked = Instant::now() - Duration::from_secs(3600);
 
     loop {
         sleep(Duration::from_secs(15)).await;
-
-        if available_at.elapsed() >= Duration::from_secs(300) {
-            match client.get_available_reward_campaign_ids().await {
-                Ok(ids) => {
-                    if !ids.is_empty() {
-                        available_ids = ids.into_iter().collect();
-                        available_loaded = true;
-                        available_at = Instant::now();
-                    }
-                }
-                Err(e) => debug!("获取可领奖励活动列表失败：{e}"),
-            }
-        }
 
         if campaigns_at.elapsed() >= Duration::from_secs(300) {
             match client.get_reward_campaigns().await {
@@ -1330,14 +1311,9 @@ async fn reward_watch_scheduler(
                     "奖励进度 {}（{}）组 {}: cur={}/{} status={:?} grants={} repeat={} need_all={}",
                     prog.name, prog.id, g.id, cur, minutes, status, grants, repeat_times, need_all
                 );
-                // 不在「可领」列表 → 限量奖励已售罄/下架（进度接口仍可能显示 CLAIMABLE，但永远发不出码）
-                let sold_out = available_loaded
-                    && !available_ids.contains(&prog.id)
-                    && !matches!(status.as_str(), "CLAIMED" | "FULFILLED" | "COMPLETED");
-                let status_for_ui: &str = if sold_out { "SOLD_OUT" } else { status.as_str() };
                 watch_groups.push(serde_json::json!({
                     "id": prog.id, "name": prog.name, "group_id": g.id, "group_name": g.name,
-                    "status": status_for_ui, "cur": cur, "need": minutes, "grants": grants,
+                    "status": status, "cur": cur, "need": minutes, "grants": grants,
                     "repeat": repeat_times, "repeat_need_all": need_all,
                     "game": campaign_games.get(&prog.id).cloned().unwrap_or_default(),
                     "summary": c.summary,
@@ -1356,10 +1332,6 @@ async fn reward_watch_scheduler(
                             .collect();
                         claimed_groups.push((prog.id.clone(), g.id.clone(), g.name.clone(), rw));
                     }
-                    continue;
-                }
-                if sold_out {
-                    // 已售罄：不进 needing（不再白刷观看时长）、不进 ready（不再重试无效 claim）
                     continue;
                 }
                 let reward_items: Vec<(String, String)> = g.rewards.iter()
