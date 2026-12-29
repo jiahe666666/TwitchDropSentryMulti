@@ -1190,6 +1190,9 @@ async fn reward_watch_scheduler(
     use twitch_gql_rs::structs::RewardCampaign;
     let mut campaigns: Vec<RewardCampaign> = Vec::new();
     let mut campaign_games: HashMap<String, String> = HashMap::new();
+    // 低优先级活动（Snowball Showdown，任意 Minecraft 主播可刷）：其他 6 个指定主播活动只要
+    // 有人开播就优先切过去，避免一直消耗在 Snowball 上错过限时主播。
+    let mut low_priority_campaigns: HashSet<String> = HashSet::new();
     let mut campaigns_at = Instant::now() - Duration::from_secs(3600);
     let mut target: Option<Channel> = None;
     let mut target_campaigns: HashSet<String> = HashSet::new();
@@ -1233,9 +1236,13 @@ async fn reward_watch_scheduler(
                         watchable.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(" / ")
                     );
                     campaign_games.clear();
+                    low_priority_campaigns.clear();
                     for c in &watchable {
                         if let Some(g) = c.game.as_ref() {
                             campaign_games.insert(c.id.clone(), g.displayName.clone());
+                        }
+                        if c.name.to_lowercase().contains("snowball") {
+                            low_priority_campaigns.insert(c.id.clone());
                         }
                     }
                     campaigns = watchable;
@@ -1425,11 +1432,25 @@ async fn reward_watch_scheduler(
                         _ => false,
                     }
                 };
-                if offline || hls_bad {
+                let higher_priority_live = target_campaigns
+                    .iter()
+                    .all(|c| low_priority_campaigns.contains(c))
+                    && !target_campaigns.is_empty()
+                    && needing.iter().any(|c| {
+                        !low_priority_campaigns.contains(c)
+                            && *live_ok.get(c).unwrap_or(&false)
+                    });
+                if offline || hls_bad || higher_priority_live {
                     info!(
                         "新版奖励活动频道 {} {}，释放并切换下一个",
                         t.channel_login,
-                        if offline { "已下播" } else { "HLS 观看持续失败" }
+                        if offline {
+                            "已下播"
+                        } else if hls_bad {
+                            "HLS 观看持续失败"
+                        } else {
+                            "低于其他活动优先级（其他活动主播已开播），让位切换"
+                        }
                     );
                     release_reward_channel(&state, t).await;
                     consumed.insert(t.channel_id.clone(), Instant::now());
@@ -1488,7 +1509,9 @@ async fn reward_watch_scheduler(
                 })
                 .max_by_key(|(_, (_, cnt, viewers, cset))| {
                     let best_rank = cset.iter().map(game_rank).min().unwrap_or(u32::MAX / 2);
-                    (u32::MAX - best_rank, *cnt, *viewers)
+                    // 覆盖任一非 Snowball（指定主播）活动优先于只看 Snowball 的频道
+                    let non_low = cset.iter().filter(|cid| !low_priority_campaigns.contains(*cid)).count() as u32;
+                    (u32::MAX - best_rank, non_low, *cnt, *viewers)
                 });
             if let Some((_id, (ch, cnt, viewers, cset))) = best {
                 state.channel_pool.lock().await.insert(ch.clone());
