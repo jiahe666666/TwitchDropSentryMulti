@@ -1216,7 +1216,7 @@ async fn reward_watch_scheduler(
             match client.get_reward_campaigns().await {
                 Ok(list) => {
                     let now = chrono::Utc::now();
-                    let watchable: Vec<RewardCampaign> = list
+                    let mut watchable: Vec<RewardCampaign> = list
                         .into_iter()
                         .filter(|c| {
                             let starts_ok = chrono::DateTime::parse_from_rfc3339(&c.startsAt)
@@ -1232,6 +1232,22 @@ async fn reward_watch_scheduler(
                             starts_ok && ends_ok && watch_goal
                         })
                         .collect();
+                    // GQL 偶尔返回部分活动（实测 11 个突然只返回 7 个），会把仍进行中的活动丢掉，
+                    // 导致目标频道被误判「已满足」而释放、进度白刷。未到结束时间的旧活动一律保留合并。
+                    {
+                        let present: HashSet<String> = watchable.iter().map(|c| c.id.clone()).collect();
+                        for old in &campaigns {
+                            if present.contains(&old.id) {
+                                continue;
+                            }
+                            let ends_ok = chrono::DateTime::parse_from_rfc3339(&old.endsAt)
+                                .map(|t| t.with_timezone(&chrono::Utc) > now)
+                                .unwrap_or(true);
+                            if ends_ok {
+                                watchable.push(old.clone());
+                            }
+                        }
+                    }
                     info!(
                         "新版奖励活动：可观看推进 {} 个：{}",
                         watchable.len(),
