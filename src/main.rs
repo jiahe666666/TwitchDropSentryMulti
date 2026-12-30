@@ -1179,6 +1179,18 @@ fn auto_refresh_restart_if_ready(reason: &str) -> bool {
     }
 }
 
+/// 六个 Minecraft 指定主播奖励活动：campaign_id、默认展示名、指定主播 login。
+/// 这些活动的参与频道查询在主播离线时可能返回空列表，所以 UI 的「主播开播」直接按
+/// login 探测主播频道直播状态与分类，并给出频道 URL（不依赖参与频道接口）。
+const MC_STREAMER_CAMPAIGNS: &[(&str, &str, &str)] = &[
+    ("b0f72154-46ed-4970-9ee8-e4ed13837e77", "Ice Dancer", "withmayx"),
+    ("8649e5af-8493-4f15-9c59-1568ea85ab2e", "Defrosting", "bekyamon"),
+    ("6a9fe359-dd0e-45bd-9823-b3bd59c404b8", "Fox Dive", "paracetamor"),
+    ("628cc2ed-8b12-4c28-bbf2-55dd73990cd6", "A Lot’l Warmer", "vegetta777"),
+    ("6a812ff6-3ec0-48f1-b5c7-59301d5d111d", "Brain Freeze", "philza"),
+    ("330a3be8-561d-4263-a394-abac693d22be", "Sweater Weather", "willyrex"),
+];
+
 async fn reward_watch_scheduler(
     client: Arc<TwitchClient>,
     mut watch_rx: tokio::sync::watch::Receiver<Option<Channel>>,
@@ -1208,6 +1220,9 @@ async fn reward_watch_scheduler(
     // 每个待推进活动当前是否有开播的参与频道（主播是否上线），每 60s 刷新，写入状态文件供 UI 展示
     let mut live_ok: HashMap<String, bool> = HashMap::new();
     let mut live_checked = Instant::now() - Duration::from_secs(3600);
+    // 六个 Minecraft 指定主播的开播探测结果（每 60s 刷新，供 Web UI 展示主播状态与频道 URL）
+    let mut streamers_json: Vec<serde_json::Value> = Vec::new();
+    let mut streamers_checked_at = String::new();
 
     loop {
         sleep(Duration::from_secs(15)).await;
@@ -1378,6 +1393,61 @@ async fn reward_watch_scheduler(
                 };
                 live_ok.insert(cid.clone(), has);
             }
+            // 六个 Minecraft 指定主播：直接按 login 探测频道是否在播、分类/观众数与频道 URL
+            let mut st_list: Vec<serde_json::Value> = Vec::new();
+            for &(cid, fallback_name, login) in MC_STREAMER_CAMPAIGNS {
+                let cname = campaigns
+                    .iter()
+                    .find(|c| c.id.as_str() == cid)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| fallback_name.to_string());
+                match client.get_stream_info(login).await {
+                    Ok(info) => {
+                        let live = info.stream.is_some();
+                        let viewers = info.stream.as_ref().map(|s| s.viewersCount).unwrap_or(0);
+                        let game = if live { info.broadcastSettings.game.displayName.clone() } else { String::new() };
+                        let title = if live { info.broadcastSettings.title.clone() } else { String::new() };
+                        let shown_login = if info.login.is_empty() { login.to_string() } else { info.login.clone() };
+                        let in_minecraft = live && game.to_lowercase().contains("minecraft");
+                        st_list.push(serde_json::json!({
+                            "campaign_id": cid,
+                            "campaign": cname,
+                            "login": shown_login,
+                            "display_name": if info.displayName.is_empty() { shown_login.clone() } else { info.displayName.clone() },
+                            "live": live,
+                            "in_minecraft": in_minecraft,
+                            "viewers": viewers,
+                            "title": title,
+                            "game": game,
+                            "url": format!("https://www.twitch.tv/{shown_login}"),
+                            "ok": true,
+                        }));
+                    }
+                    Err(e) => {
+                        debug!("主播 {} 开播探测失败：{e}", login);
+                        // 保留上一轮结果，避免临时超时把 UI 清空
+                        if let Some(old) = streamers_json.iter().find(|x| x.get("login").and_then(|v| v.as_str()) == Some(login)) {
+                            st_list.push(old.clone());
+                        } else {
+                            st_list.push(serde_json::json!({
+                                "campaign_id": cid,
+                                "campaign": cname,
+                                "login": login,
+                                "display_name": login,
+                                "live": false,
+                                "in_minecraft": false,
+                                "viewers": 0,
+                                "title": "",
+                                "game": "",
+                                "url": format!("https://www.twitch.tv/{login}"),
+                                "ok": false,
+                            }));
+                        }
+                    }
+                }
+            }
+            streamers_json = st_list;
+            streamers_checked_at = chrono::Local::now().to_rfc3339();
         }
         // 落盘观看进度状态（Web UI 读取显示）：仅记录需要 WATCH 分钟数的奖励组
         {
@@ -1390,6 +1460,8 @@ async fn reward_watch_scheduler(
                 "ready": ready.len(),
                 "progress_failed": progress_failed,
                 "groups": watch_groups,
+                "streamers": streamers_json.clone(),
+                "streamers_updated_at": streamers_checked_at.clone(),
             });
             if let Ok(s) = serde_json::to_string(&doc) {
                 let _ = tokio::fs::write("data/reward_status.json", s).await;

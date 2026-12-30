@@ -102,23 +102,44 @@ def pid_alive(pid):
     return False
 
 
+def _find_miner_pid_win():
+    """用 Toolhelp32 枚举 twitchdrops_miner.exe，不依赖 tasklist/PATH 环境。"""
+    try:
+        TH32CS_SNAPPROCESS = 0x2
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_uint32), ("cntUsage", ctypes.c_uint32),
+                ("th32ProcessID", ctypes.c_uint32), ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", ctypes.c_uint32), ("cntThreads", ctypes.c_uint32),
+                ("th32ParentProcessID", ctypes.c_uint32), ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", ctypes.c_uint32), ("szExeFile", ctypes.c_wchar * 260),
+            ]
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return None
+        try:
+            pe = PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(pe))
+            while ok:
+                if (pe.szExeFile or "").lower() == "twitchdrops_miner.exe":
+                    return int(pe.th32ProcessID)
+                ok = k32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(pe))
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(snap))
+    except Exception:
+        pass
+    return None
+
+
 def miner_pid():
     st = read_json(STATE_FILE, {})
     pid = st.get("pid")
     if pid_alive(pid):
         return pid
-    # 识别手动启动的 miner
-    try:
-        out = subprocess.check_output(
-            ["tasklist", "/FI", "IMAGENAME eq twitchdrops_miner.exe", "/FO", "CSV", "/NH"],
-            encoding="mbcs", errors="replace", timeout=5)
-        for line in out.splitlines():
-            parts = [x.strip('"') for x in line.split('","')]
-            if len(parts) >= 2 and parts[0].lower() == "twitchdrops_miner.exe":
-                return int(parts[1])
-    except Exception:
-        pass
-    return None
+    return _find_miner_pid_win()
 
 
 def bridge_ok():
@@ -178,7 +199,30 @@ def start_miner(debug=None):
         creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
     f.close()
     write_json(STATE_FILE, {"pid": p.pid, "debug": debug, "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+    time.sleep(1.2)
+    rc = p.poll()
+    if rc is not None:
+        try:
+            dbg = pathlib.Path(__file__).resolve().parent / "miner_spawn_debug.log"
+            with dbg.open("a", encoding="utf-8") as df:
+                df.write("%s spawn exited pid=%s rc=%s cwd=%s\n" % (time.strftime("%H:%M:%S"), p.pid, rc, str(APP)))
+        except Exception:
+            pass
+        return {"ok": False, "msg": "矿机启动后立即退出 rc=%s" % rc}
     return {"ok": True, "msg": "已启动 PID=%d" % p.pid, "pid": p.pid}
+
+
+def _terminate_pid(pid):
+    """用 TerminateProcess 终止进程（不依赖 taskkill/PATH；等价 taskkill /F）。"""
+    try:
+        h = ctypes.windll.kernel32.OpenProcess(0x0001, False, int(pid))  # PROCESS_TERMINATE
+        if h:
+            ok = bool(ctypes.windll.kernel32.TerminateProcess(h, 1))
+            ctypes.windll.kernel32.CloseHandle(h)
+            return ok
+    except Exception:
+        pass
+    return False
 
 
 def stop_miner():
@@ -186,8 +230,10 @@ def stop_miner():
     if not pid:
         return {"ok": False, "msg": "挂机未运行"}
     try:
-        subprocess.run(["taskkill", "/PID", str(pid), "/F"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        if not _terminate_pid(pid):
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        time.sleep(0.3)
     except Exception as e:
         return {"ok": False, "msg": "停止失败: %s" % e}
     st = read_json(STATE_FILE, {})
@@ -1129,6 +1175,19 @@ input[type=text]::placeholder,textarea::placeholder{color:var(--mute)}
 .wp-pill.off{color:#cbd5e1;border-color:var(--line2);background:rgba(255,255,255,.05)}
 .wp-empty{padding:26px 8px;text-align:center;color:var(--dim);font-size:13px}
 .wp-empty b{display:block;color:var(--txt);font-size:14px;margin-bottom:4px}
+/* ---------- Minecraft 指定主播开播状态 ---------- */
+.st-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(248px,1fr));gap:10px}
+.st-card{border:1px solid var(--line);background:rgba(255,255,255,.022);border-radius:13px;padding:11px 12px;display:flex;flex-direction:column;gap:7px;min-width:0;transition:border-color .2s,background .2s}
+.st-card.live{border-color:rgba(52,211,153,.45);background:linear-gradient(150deg,rgba(52,211,153,.11),rgba(255,255,255,.02))}
+.st-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.st-camp{font-size:13px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.st-who{display:flex;align-items:baseline;gap:6px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.st-who b{font-size:12.5px;font-weight:600;color:var(--txt);overflow:hidden;text-overflow:ellipsis}
+.st-who span{font-size:11.5px;color:var(--dim);flex:none}
+.st-url{font-size:11.5px;color:#93c5fd;text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+.st-url:hover{text-decoration:underline;color:#bfdbfe}
+.st-meta{font-size:11px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:16px}
+.st-card.live .st-meta{color:#a7f3d0}
 
 .toast{position:fixed;left:50%;bottom:26px;z-index:80;transform:translate(-50%,16px);background:#1b2033;border:1px solid var(--line2);color:var(--txt);padding:9px 16px;border-radius:11px;font-size:13px;font-weight:500;box-shadow:0 16px 40px rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:.22s}
 .toast.show{opacity:1;transform:translate(-50%,0)}
@@ -1268,6 +1327,13 @@ input[type=text]::placeholder,textarea::placeholder{color:var(--mute)}
     </div>
     <div class="card" style="margin-top:14px">
       <div class="card-head">
+        <div><div class="card-title">Minecraft 指定主播开播状态</div><div class="card-sub">自动探测六个主播奖励活动的指定主播频道（约 60 秒刷新）· 点击频道地址打开直播间</div></div>
+        <span class="count-badge" id="stCount">探测中…</span>
+      </div>
+      <div class="st-grid" id="stGrid"></div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <div class="card-head">
         <div><div class="card-title">奖励活动观看进度</div><div class="card-sub">主账号观看分钟数 · 达标（15 分钟）后自动为前 64 个账号领取并写入兑换码</div></div>
         <span class="count-badge" id="wpCount">0 个</span>
       </div>
@@ -1288,6 +1354,14 @@ let S = null;
 let editorReady = false;
 let rewardsData = null;
 let campData = null;
+const MC_STREAMERS = [
+  {campaign: 'Ice Dancer', login: 'withmayx'},
+  {campaign: 'Defrosting', login: 'bekyamon'},
+  {campaign: 'Fox Dive', login: 'paracetamor'},
+  {campaign: 'A Lot’l Warmer', login: 'vegetta777'},
+  {campaign: 'Brain Freeze', login: 'philza'},
+  {campaign: 'Sweater Weather', login: 'willyrex'},
+];
 let rewardData = [];
 let kindFilter = 'all';
 let campLoading = true;
@@ -1991,6 +2065,7 @@ function renderWatch(){
   $('wpReady').textContent = st.ready != null ? st.ready : '—';
   $('wpUpd').textContent = d.mtime ? new Date(d.mtime * 1000).toLocaleTimeString() : '—';
   $('tabWatchCnt').textContent = st.needing != null ? String(st.needing) : '–';
+  renderStreamers(st);
   $('wpCount').textContent = list.length + ' 个';
   const el = $('wpList');
   if (!list.length) {
@@ -2015,6 +2090,53 @@ function renderWatch(){
       '<div><div class="wp-pill ' + cls + '">' + pill + '</div></div>' +
     '</div>';
   }).join('');
+}
+
+function renderStreamers(st){
+  const grid = $('stGrid');
+  if (!grid) return;
+  const hasData = Array.isArray(st.streamers) && st.streamers.length > 0;
+  const arr = hasData ? st.streamers : MC_STREAMERS.map(x => ({
+    campaign: x.campaign, login: x.login, display_name: x.login,
+    live: false, in_minecraft: false, viewers: 0, title: '', game: '',
+    url: 'https://www.twitch.tv/' + x.login, ok: null,
+  }));
+  let liveCnt = 0, mcCnt = 0;
+  grid.innerHTML = arr.map(x => {
+    const live = !!x.live;
+    const ok = x.ok !== false;
+    if (live) liveCnt++;
+    if (live && x.in_minecraft) mcCnt++;
+    const login = x.login || '';
+    const url = x.url || ('https://www.twitch.tv/' + login);
+    let pill = '<span class="wp-pill off">未开播</span>';
+    if (!ok) pill = '<span class="wp-pill off">探测失败</span>';
+    else if (live) pill = '<span class="wp-pill on">直播中</span>';
+    let meta = '暂未开播';
+    if (!ok) meta = '暂时无法查询直播状态，稍后自动重试';
+    else if (live) {
+      const parts = [];
+      if (x.game) parts.push(x.game + (x.in_minecraft ? '' : '（非 Minecraft 分类）'));
+      if (x.viewers) parts.push(Number(x.viewers).toLocaleString() + ' 人观看');
+      meta = parts.join(' · ') || '直播中';
+    }
+    const title = (live && ok && x.title) ? x.title : '';
+    return '<div class="st-card' + (live && ok ? ' live' : '') + '">' +
+      '<div class="st-top"><div class="st-camp" title="' + esc(x.campaign || '') + '">' + esc(x.campaign || '') + '</div>' + pill + '</div>' +
+      '<div class="st-who"><b>' + esc(x.display_name || login) + '</b><span>@' + esc(login) + '</span></div>' +
+      '<a class="st-url" href="' + esc(url) + '" target="_blank" rel="noopener">' + esc(url) + '</a>' +
+      '<div class="st-meta" title="' + esc(meta + (title ? ' · ' + title : '')) + '">' + esc(meta) + (title ? ' · ' + esc(title) : '') + '</div>' +
+    '</div>';
+  }).join('');
+  const cnt = $('stCount');
+  if (cnt) {
+    if (!hasData) {
+      cnt.textContent = '等待探测…';
+    } else {
+      const t = st.streamers_updated_at ? (' · ' + String(st.streamers_updated_at).slice(11, 19) + ' 更新') : '';
+      cnt.textContent = liveCnt + ' / ' + arr.length + ' 在播' + (mcCnt ? '（Minecraft ' + mcCnt + '）' : '') + t;
+    }
+  }
 }
 
 /* ---------------- tabs ---------------- */
